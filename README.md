@@ -5,6 +5,12 @@ A policy-driven release controller and authority execution boundary component of
 Website: https://howlcipher.github.io/howlchangeops/  
 Repository: https://github.com/howlcipher/howlchangeops
 
+## Project planning
+
+The root `.howlproject` marker identifies the canonical HowlChangeOps plan
+in the Howl workspace. Authority policy and execution evidence remain with
+HowlChangeOps.
+
 ## What problem does it solve?
 HowlChangeOps bridges the gap between AI proposals and production reality using bounded execution. AI agents are excellent at reasoning about when a release candidate should be created, but they cannot be given unconstrained authority to mutate your repository. HowlChangeOps proves that **intent is not authority**. It allows an AI (or a user) to propose actions, strictly validates intent via deterministic `HowlFrame` capability checks, requires trusted approval for state mutations, and executes bounded operations securely.
 
