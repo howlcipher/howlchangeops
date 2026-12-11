@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Register canonical HowlProject placement and verify it in CI.
+
+
+## Unreleased
+
 * Restore unconditional Model B execution refusal despite caller-selected ledger
   environment variables. Refuse all real lower-level `authority execute` actions
   until independently authenticated protected deployment exists; preserve and

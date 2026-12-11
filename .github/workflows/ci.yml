@@ -12,6 +12,11 @@ jobs:
     steps:
     - uses: actions/checkout@v3
 
+    - name: Check canonical planning placement
+      run: |
+        test "$(cat .howlproject)" = "howlchangeops"
+        test ! -e ROADMAP.md
+
     - name: Set up Go
       uses: actions/setup-go@v4
       with:
