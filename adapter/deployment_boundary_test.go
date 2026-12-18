@@ -991,12 +991,9 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 	})
 }
 
-// Gap G3 (docs/deployment_boundary.md), flip when fixed: replay protection in the legacy path
-// only fires when the receipt file can be read. A receipt that exists but is
-// unreadable (here: a directory) is skipped, and execution proceeds to the
-// policy. This test PINS THE CURRENT, UNDESIRABLE BEHAVIOR; if the gap is
-// fixed, change it to expect ALREADY_EXECUTED.
-func TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck(t *testing.T) {
+// A receipt that exists but cannot be read (here: a directory) must not bypass
+// replay protection (gap G3, fixed): execute fails closed before the policy.
+func TestDeploymentBoundaryExecuteRefusesUnreadableReceipt(t *testing.T) {
 	bin := buildFakePolicyBinary(t)
 	f := newBoundaryFixture(t, bin, "", nil)
 	dec := f.writeDecision("decision-unreadable-receipt", "create_release_candidate", "testrepo")
@@ -1005,15 +1002,8 @@ func TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck(t *testing.T)
 		t.Fatal(err)
 	}
 	res, exit := f.run("execute", dec.ID)
-	if exit != 1 || res.Error == nil || res.Error.Code == "ALREADY_EXECUTED" {
-		t.Fatalf("gap fixed? replay refusal now fires: exit %d %+v", exit, res)
-	}
-	if res.Error.Code != "EVALUATION_ERROR" {
-		t.Fatalf("unexpected result for pinned gap: %+v", res.Error)
-	}
-	if data, _ := os.ReadFile(f.hfLog); len(data) == 0 {
-		t.Fatal("policy was not reached; the replay check unexpectedly refused")
-	}
+	f.expectRefusal(res, exit, "denied", "RECEIPT_UNREADABLE")
+	f.assertNoSideEffects()
 }
 
 // Rollback verifies the decision digest exactly as approve and execute do

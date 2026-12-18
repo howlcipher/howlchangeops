@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Behavior change (G3, partial): `execute` now refuses with `RECEIPT_UNREADABLE` when a receipt for the decision exists but cannot be read, instead of skipping replay protection and re-running the policy.
 * Fix (G9): a denied or failed `execute`, `rollback` or `dogfood` evaluation no longer leaves its temporary proposal file (for example `tmp_proposal.json`) in the state directory.
 * Behavior change (G8): `rollback` now verifies the decision digest like `approve` and `execute` and refuses an edited decision with `DECISION_MODIFIED`. Previously a hand-edited decision could steer which candidate tag rollback examined.
 * Behavior change (G1): `approve` and `execute` now refuse with `APPROVAL_KEY_MISSING` when the approval key file is empty or whitespace-only. Previously an empty file was accepted as an HMAC key, so anyone could mint valid approvals. Anyone using a blank key file must provision a real key.

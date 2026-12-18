@@ -124,7 +124,7 @@ and requires each to be one of the expected read-only calls.
 | --- | --- | --- |
 | Unknown decision refused (`DECISION_NOT_FOUND`) | `adapter/main.go:1153` | `TestDeploymentBoundaryExecuteRefusals/unknown_decision` |
 | Edited decision refused (`DECISION_MODIFIED`) | `adapter/main.go:1157-1159` | `.../modified_decision` |
-| Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); an unreadable receipt bypasses it (gap G3) | `adapter/main.go:1166-1177` | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck` (pins the bypass); shell replay scenario in `tests/adversarial_test.sh` |
+| Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); a receipt that exists but cannot be read is refused too (`RECEIPT_UNREADABLE`) | `adapter/main.go:1166-1180` | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt`; shell replay scenario in `tests/adversarial_test.sh` |
 | Decision for a repo absent from the trusted config refused (`UNKNOWN_REPOSITORY`) | `adapter/main.go:1179-1182` | `.../repository_not_in_trusted_configuration` |
 | No usable approval key (as for `approve`): refused (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1188-1190` (`getApprovalKey`) | `.../approval_key_not_configured`, `.../approval_key_file_empty`, `.../approval_key_file_whitespace_only` |
 | Forged or edited approval refused (`APPROVAL_INVALID`) | `adapter/main.go:1197-1206` | `.../approval_signature_forged`, `.../approval_edited_after_signing`; shell scenarios 1 and 2 in `tests/adversarial_test.sh` |
@@ -188,6 +188,15 @@ elsewhere on this page predate these fixes and may be off by a few lines.
   `TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal` (execute and
   rollback evaluation failures).
 
+* **G3 (part). Unreadable receipt bypassed replay protection (fixed).** The
+  guard was `if recData, err := os.ReadFile(receiptFile); err == nil`, so a
+  receipt that existed but could not be read (for example a directory at that
+  path) skipped the check. `execute` now refuses with `RECEIPT_UNREADABLE`
+  (status `denied`) for any read error other than "does not exist", before the
+  policy runs. Test: `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt`.
+  Deleting a receipt still permits re-execution, which remains the host-trust
+  assumption described under G3 below.
+
 ## Gaps
 
 These are documented observations that remain open.
@@ -199,10 +208,11 @@ These are documented observations that remain open.
   read the key file and mint approvals. The refusals above bound honest or
   prompt-injected callers, not a same-UID attacker.
 * **G3. Local state is trusted, not protected.** Replay protection in the legacy
-  path is the presence of `receipts/<id>.json` in the state directory
-  (`adapter/main.go:1166-1177`); deleting it permits a second execution, and a receipt that exists but cannot be read (for example a directory at that path) skips the check entirely because the guard is `if recData, err := os.ReadFile(receiptFile); err == nil` (`adapter/main.go:1168`). Verified: execution then proceeds to the policy (`TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck` pins this current behavior; change it when fixed). Configuration,
-  policy and key files are not permission-checked. `docs/threat_model.md` states
-  these as host-trust assumptions; no code enforces them.
+  path is the presence of `receipts/<id>.json` in the state directory;
+  deleting it permits a second execution. Configuration, policy and key files
+  are not permission-checked. `docs/threat_model.md` states these as host-trust
+  assumptions; no code enforces them. (The narrower bypass, a receipt that
+  exists but cannot be read, is closed; see Closed gaps.)
 * **G4. `executeModelB` is unreachable.** `adapter/authority.go:361` is called
   only from `adapter/main.go:1162`, which the `model_b` gate at
   `adapter/main.go:793-799` pre-empts. This matches the documented unconditional

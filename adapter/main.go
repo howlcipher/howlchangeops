@@ -1171,9 +1171,14 @@ func main() {
 
 		// Replay protection - check existing receipts
 		receiptFile := filepath.Join(receiptsDir, decID+".json")
-		if recData, err := os.ReadFile(receiptFile); err == nil {
+		prevData, recErr := os.ReadFile(receiptFile)
+		if recErr != nil && !os.IsNotExist(recErr) {
+			// A receipt exists but cannot be read: fail closed (gap G3).
+			die("denied", "RECEIPT_UNREADABLE", "DENIED: Receipt for decision %s exists but cannot be read: %v", decID, recErr)
+		}
+		if recErr == nil {
 			var prevRec ExecutionReceipt
-			if json.Unmarshal(recData, &prevRec) == nil {
+			if json.Unmarshal(prevData, &prevRec) == nil {
 				if prevRec.Verification == "PASS" {
 					die("denied", "ALREADY_EXECUTED", "%s", "DENIED: Decision already executed successfully")
 				}
