@@ -12,11 +12,15 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +34,7 @@ type boundaryFixture struct {
 	bin    string
 	hfBin  string // HOWLFRAME_BIN for this fixture
 	hfLog  string // file the fake HowlFrame appends to on `run`
+	root   string
 	work   string
 	home   string
 	state  string
@@ -37,7 +42,24 @@ type boundaryFixture struct {
 	cfg    string
 	key    string
 	hasKey bool
-	extra  []string // additional environment (for example a fake gh on PATH)
+	before map[string]string // snapshot taken immediately before the last command
+	extra  []string          // additional environment (for example a fake gh on PATH)
+}
+
+// cleanEnv returns the process environment without any GIT_* variable (repo
+// overrides such as GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_COMMON_DIR,
+// GIT_CONFIG_PARAMETERS ...) so a caller's git context can never leak into, or
+// be modified by, a fixture. Git is then pinned to ceiling and to no global or
+// system configuration.
+func cleanEnv(ceiling string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(strings.SplitN(kv, "=", 2)[0], "GIT_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CEILING_DIRECTORIES="+ceiling)
 }
 
 func gitIn(t *testing.T, dir string, args ...string) string {
@@ -45,7 +67,7 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 	full := append([]string{"-c", "user.name=Test User", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)
 	cmd := exec.Command("git", full...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+	cmd.Env = cleanEnv(filepath.Dir(dir))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v: %s", args, err, out)
@@ -57,8 +79,11 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 // fake HowlFrame is used that records (and refuses) any policy run.
 func newBoundaryFixture(t *testing.T, bin, realHowlFrame string, cfgMutate func(*Config)) *boundaryFixture {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("boundary fixtures use POSIX sh scripts for the fake howlframe and gh")
+	}
 	root := t.TempDir()
-	f := &boundaryFixture{t: t, bin: bin, work: filepath.Join(root, "work"), home: filepath.Join(root, "home"), state: filepath.Join(root, "state"), repo: filepath.Join(root, "repo")}
+	f := &boundaryFixture{t: t, bin: bin, root: root, work: filepath.Join(root, "work"), home: filepath.Join(root, "home"), state: filepath.Join(root, "state"), repo: filepath.Join(root, "repo")}
 	for _, d := range []string{f.work, f.home, f.state, f.repo} {
 		if err := os.MkdirAll(d, 0755); err != nil {
 			t.Fatal(err)
@@ -128,7 +153,7 @@ func (f *boundaryFixture) keyBytes() []byte {
 
 func (f *boundaryFixture) env() []string {
 	var env []string
-	for _, kv := range os.Environ() {
+	for _, kv := range cleanEnv(f.root) {
 		name := strings.SplitN(kv, "=", 2)[0]
 		if strings.HasPrefix(name, "HOWLCHANGEOPS_") || strings.HasPrefix(name, "CHANGEOPS_") || name == "HOWLFRAME_BIN" || name == "HOME" || name == "XDG_CONFIG_HOME" {
 			continue
@@ -143,7 +168,6 @@ func (f *boundaryFixture) env() []string {
 		"HOWLFRAME_BIN="+f.hfBin,
 		"GOCACHE="+filepath.Join(f.home, "gocache"),
 		"GOPROXY=off", "GOTOOLCHAIN=local", "GOFLAGS=",
-		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
 	)
 	if f.hasKey {
 		env = append(env, "HOWLCHANGEOPS_APPROVAL_KEY_FILE="+f.key)
@@ -155,6 +179,7 @@ func (f *boundaryFixture) env() []string {
 // process exit code.
 func (f *boundaryFixture) run(args ...string) (res *result, exit int) {
 	f.t.Helper()
+	f.before = f.snap()
 	cmd := exec.Command(f.bin, append(args, "--json")...)
 	cmd.Dir = f.work
 	cmd.Env = f.env()
@@ -177,6 +202,7 @@ func (f *boundaryFixture) run(args ...string) (res *result, exit int) {
 // runText runs a command that has no --json mode and returns its combined output.
 func (f *boundaryFixture) runText(args ...string) (string, int) {
 	f.t.Helper()
+	f.before = f.snap()
 	cmd := exec.Command(f.bin, args...)
 	cmd.Dir = f.work
 	cmd.Env = f.env()
@@ -208,18 +234,67 @@ func expectMessage(t *testing.T, res *result, substr string) {
 	}
 }
 
-// assertNoSideEffects fails if the refused command created a tag, approval,
-// receipt, or ran the HowlFrame policy.
-func (f *boundaryFixture) assertNoSideEffects(wantApprovals, wantReceipts int) {
+// snap records the sha256 of every decision, approval and receipt file plus the
+// repository's tags, so a refused command that overwrites, adds or removes any
+// of them is detected (a bare directory count cannot see an overwrite).
+func (f *boundaryFixture) snap() map[string]string {
 	f.t.Helper()
-	if tags := gitIn(f.t, f.repo, "tag", "-l"); tags != "" {
-		f.t.Fatalf("refused command created tags: %q", tags)
+	m := map[string]string{}
+	for _, d := range []string{"decisions", "approvals", "receipts"} {
+		dir := filepath.Join(f.state, d)
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		for _, e := range entries {
+			sum := "directory"
+			if !e.IsDir() {
+				data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+				if err != nil {
+					f.t.Fatal(err)
+				}
+				h := sha256.Sum256(data)
+				sum = hex.EncodeToString(h[:])
+			}
+			m[d+"/"+e.Name()] = sum
+		}
 	}
-	if got := dirCount(f.t, filepath.Join(f.state, "approvals")); got != wantApprovals {
-		f.t.Fatalf("approvals dir has %d entries, want %d", got, wantApprovals)
+	m["git tags"] = gitIn(f.t, f.repo, "tag", "-l")
+	return m
+}
+
+func diffSnap(before, after map[string]string) string {
+	var diffs []string
+	for k, v := range after {
+		if bv, ok := before[k]; !ok {
+			diffs = append(diffs, "added "+k)
+		} else if bv != v {
+			diffs = append(diffs, "changed "+k)
+		}
 	}
-	if got := dirCount(f.t, filepath.Join(f.state, "receipts")); got != wantReceipts {
-		f.t.Fatalf("receipts dir has %d entries, want %d", got, wantReceipts)
+	for k := range before {
+		if _, ok := after[k]; !ok {
+			diffs = append(diffs, "removed "+k)
+		}
+	}
+	sort.Strings(diffs)
+	return strings.Join(diffs, ", ")
+}
+
+// assertNoSideEffects fails if the last command changed any decision, approval,
+// receipt or tag (byte-for-byte), or ran the HowlFrame runtime. The fake
+// HowlFrame is installed with a placeholder policy artifact, so it would have
+// been called had evaluation been attempted.
+func (f *boundaryFixture) assertNoSideEffects() {
+	f.t.Helper()
+	if f.before == nil {
+		f.t.Fatal("assertNoSideEffects without a preceding command")
+	}
+	if d := diffSnap(f.before, f.snap()); d != "" {
+		f.t.Fatalf("refused command changed state: %s", d)
 	}
 	if f.hfLog != "" {
 		if data, err := os.ReadFile(f.hfLog); err == nil && len(data) > 0 {
@@ -228,16 +303,20 @@ func (f *boundaryFixture) assertNoSideEffects(wantApprovals, wantReceipts int) {
 	}
 }
 
-func dirCount(t *testing.T, dir string) int {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0
+func (f *boundaryFixture) assertNoRecords() {
+	f.t.Helper()
+	for _, d := range []string{"decisions", "approvals", "receipts"} {
+		entries, err := os.ReadDir(filepath.Join(f.state, d))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			f.t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			f.t.Fatalf("%s is not empty: %d entries", d, len(entries))
+		}
 	}
-	if err != nil {
-		t.Fatal(err)
+	if tags := gitIn(f.t, f.repo, "tag", "-l"); tags != "" {
+		f.t.Fatalf("tags exist: %q", tags)
 	}
-	return len(entries)
 }
 
 func (f *boundaryFixture) writeDecision(id, action, repo string) Decision {
@@ -261,17 +340,19 @@ func (f *boundaryFixture) putDecision(dec Decision) {
 	}
 }
 
-func (f *boundaryFixture) putApproval(dec Decision, mutate func(*Approval)) {
+// putApproval writes a signed approval. All times derive from one fixed
+// instant; pre edits the claims before signing, post edits the file contents
+// after signing (to model tampering).
+func (f *boundaryFixture) putApproval(dec Decision, pre func(a *Approval, now time.Time), post func(a *Approval)) {
 	f.t.Helper()
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Second)
 	app := Approval{Schema: "howlchangeops.approval/v1", ApprovalID: "app-fixture", DecisionID: dec.ID, DecisionDigest: dec.Digest, Repo: dec.Proposal.Repo, Action: dec.Proposal.Action, Revision: dec.Evidence.Revision, Approver: "fixture", Confirmation: "owner_relayed", IssuedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(10 * time.Minute).Format(time.RFC3339), Nonce: "1"}
-	if mutate != nil {
-		mutate(&app)
+	if pre != nil {
+		pre(&app, now)
 	}
 	app.Signature = signApproval(app, f.keyBytes())
-	if mutate != nil {
-		// A mutation that must break the signature re-applies afterwards.
-		mutate(&app)
+	if post != nil {
+		post(&app)
 	}
 	dir := filepath.Join(f.state, "approvals")
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -283,14 +364,27 @@ func (f *boundaryFixture) putApproval(dec Decision, mutate func(*Approval)) {
 	}
 }
 
-func TestDeploymentBoundaryApproveRefusals(t *testing.T) {
+// buildFakePolicyBinary builds the CLI and installs a placeholder policy
+// artifact where the CLI resolves it (beside the executable). With a fake
+// HowlFrame, any attempt to evaluate the policy then reaches the fake and is
+// recorded, so an empty invocation log proves the policy was never attempted.
+func buildFakePolicyBinary(t *testing.T) string {
+	t.Helper()
 	bin := buildChangeOpsBinary(t)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(bin), "howlchangeops.hfbc"), []byte("placeholder policy artifact\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestDeploymentBoundaryApproveRefusals(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
 
 	t.Run("unknown decision", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		res, exit := f.run("approve", "decision-missing", "--owner-confirmed")
 		f.expectRefusal(res, exit, "failed", "DECISION_NOT_FOUND")
-		f.assertNoSideEffects(0, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("modified decision", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
@@ -299,7 +393,7 @@ func TestDeploymentBoundaryApproveRefusals(t *testing.T) {
 		f.putDecision(dec)
 		res, exit := f.run("approve", dec.ID, "--owner-confirmed")
 		f.expectRefusal(res, exit, "denied", "DECISION_MODIFIED")
-		f.assertNoSideEffects(0, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("approval key not configured", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
@@ -307,7 +401,7 @@ func TestDeploymentBoundaryApproveRefusals(t *testing.T) {
 		dec := f.writeDecision("decision-nokey", "create_release_candidate", "testrepo")
 		res, exit := f.run("approve", dec.ID, "--owner-confirmed")
 		f.expectRefusal(res, exit, "blocked", "APPROVAL_KEY_MISSING")
-		f.assertNoSideEffects(0, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("approval key file unreadable", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
@@ -315,42 +409,42 @@ func TestDeploymentBoundaryApproveRefusals(t *testing.T) {
 		dec := f.writeDecision("decision-badkey", "create_release_candidate", "testrepo")
 		res, exit := f.run("approve", dec.ID, "--owner-confirmed")
 		f.expectRefusal(res, exit, "blocked", "APPROVAL_KEY_MISSING")
-		f.assertNoSideEffects(0, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("no terminal and no owner-confirmed flag", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-noterm", "create_release_candidate", "testrepo")
 		res, exit := f.run("approve", dec.ID) // stdin is not a terminal
 		f.expectRefusal(res, exit, "blocked", "OWNER_CONFIRMATION_REQUIRED")
-		f.assertNoSideEffects(0, 0)
+		f.assertNoSideEffects()
 	})
 }
 
 func TestDeploymentBoundaryExecuteRefusals(t *testing.T) {
-	bin := buildChangeOpsBinary(t)
+	bin := buildFakePolicyBinary(t)
 
 	t.Run("unknown decision", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		res, exit := f.run("execute", "decision-missing")
 		f.expectRefusal(res, exit, "failed", "DECISION_NOT_FOUND")
-		f.assertNoSideEffects(0, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("modified decision", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-mod", "create_release_candidate", "testrepo")
-		f.putApproval(dec, nil)
+		f.putApproval(dec, nil, nil)
 		dec.Proposal.Repo = "otherrepo"
 		f.putDecision(dec)
 		res, exit := f.run("execute", dec.ID)
 		f.expectRefusal(res, exit, "denied", "DECISION_MODIFIED")
-		f.assertNoSideEffects(1, 0)
+		f.assertNoSideEffects()
 	})
 	for name, body := range map[string]string{"passed": `{"verification":"PASS"}`, "failed": `{"verification":"FAIL","rollback_status":"NOT_NEEDED"}`, "unparsable": `not json`} {
 		body := body
 		t.Run("replay after "+name+" receipt", func(t *testing.T) {
 			f := newBoundaryFixture(t, bin, "", nil)
 			dec := f.writeDecision("decision-replay", "create_release_candidate", "testrepo")
-			f.putApproval(dec, nil)
+			f.putApproval(dec, nil, nil)
 			if err := os.MkdirAll(filepath.Join(f.state, "receipts"), 0755); err != nil {
 				t.Fatal(err)
 			}
@@ -359,38 +453,38 @@ func TestDeploymentBoundaryExecuteRefusals(t *testing.T) {
 			}
 			res, exit := f.run("execute", dec.ID)
 			f.expectRefusal(res, exit, "denied", "ALREADY_EXECUTED")
-			f.assertNoSideEffects(1, 1)
+			f.assertNoSideEffects()
 		})
 	}
 	t.Run("repository not in trusted configuration", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-unknown-repo", "create_release_candidate", "notconfigured")
-		f.putApproval(dec, nil)
+		f.putApproval(dec, nil, nil)
 		res, exit := f.run("execute", dec.ID)
 		f.expectRefusal(res, exit, "failed", "UNKNOWN_REPOSITORY")
-		f.assertNoSideEffects(1, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("approval key not configured", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-nokey", "create_release_candidate", "testrepo")
-		f.putApproval(dec, nil)
+		f.putApproval(dec, nil, nil)
 		f.hasKey = false
 		res, exit := f.run("execute", dec.ID)
 		f.expectRefusal(res, exit, "blocked", "APPROVAL_KEY_MISSING")
-		f.assertNoSideEffects(1, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("approval signature forged", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-forged", "create_release_candidate", "testrepo")
-		f.putApproval(dec, func(a *Approval) { a.Signature = strings.Repeat("0", 64) })
+		f.putApproval(dec, nil, func(a *Approval) { a.Signature = strings.Repeat("0", 64) })
 		res, exit := f.run("execute", dec.ID)
 		f.expectRefusal(res, exit, "denied", "APPROVAL_INVALID")
-		f.assertNoSideEffects(1, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("approval edited after signing", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-edited", "create_release_candidate", "testrepo")
-		f.putApproval(dec, nil)
+		f.putApproval(dec, nil, nil)
 		path := filepath.Join(f.state, "approvals", dec.ID+".json")
 		data, _ := os.ReadFile(path)
 		data = []byte(strings.Replace(string(data), `"create_release_candidate"`, `"record_release_ready"`, 1))
@@ -399,28 +493,28 @@ func TestDeploymentBoundaryExecuteRefusals(t *testing.T) {
 		}
 		res, exit := f.run("execute", dec.ID)
 		f.expectRefusal(res, exit, "denied", "APPROVAL_INVALID")
-		f.assertNoSideEffects(1, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("validly signed approval bound to a different decision digest", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-transfer", "create_release_candidate", "testrepo")
-		f.putApproval(dec, func(a *Approval) { a.DecisionDigest = strings.Repeat("a", 64) })
+		f.putApproval(dec, func(a *Approval, _ time.Time) { a.DecisionDigest = strings.Repeat("a", 64) }, nil)
 		res, exit := f.run("execute", dec.ID)
 		f.expectRefusal(res, exit, "denied", "APPROVAL_INVALID")
-		f.assertNoSideEffects(1, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("approval expired", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-expired", "create_release_candidate", "testrepo")
-		f.putApproval(dec, func(a *Approval) { a.ExpiresAt = time.Now().UTC().Add(-time.Minute).Format(time.RFC3339) })
+		f.putApproval(dec, func(a *Approval, now time.Time) { a.ExpiresAt = now.Add(-time.Minute).Format(time.RFC3339) }, nil)
 		res, exit := f.run("execute", dec.ID)
 		f.expectRefusal(res, exit, "denied", "APPROVAL_EXPIRED")
-		f.assertNoSideEffects(1, 0)
+		f.assertNoSideEffects()
 	})
 }
 
 func TestDeploymentBoundaryEvaluateInputRefusals(t *testing.T) {
-	bin := buildChangeOpsBinary(t)
+	bin := buildFakePolicyBinary(t)
 	// Even a repository id that the trusted configuration happens to map must
 	// be refused when it is not a plain identifier (path traversal).
 	f := newBoundaryFixture(t, bin, "", func(c *Config) {
@@ -441,7 +535,7 @@ func TestDeploymentBoundaryEvaluateInputRefusals(t *testing.T) {
 		t.Run("invalid action "+action, func(t *testing.T) {
 			res, exit := f.run("evaluate", propose("action"+string(rune('a'+i)), action, "testrepo"))
 			f.expectRefusal(res, exit, "denied", "INVALID_ACTION")
-			f.assertNoSideEffects(0, 0)
+			f.assertNoSideEffects()
 		})
 	}
 	for i, repo := range []string{"../testrepo", "a/b", `a\b`, "", "not_configured", "bad name"} {
@@ -449,7 +543,7 @@ func TestDeploymentBoundaryEvaluateInputRefusals(t *testing.T) {
 		t.Run("invalid repo "+repo, func(t *testing.T) {
 			res, exit := f.run("evaluate", propose("repo"+string(rune('a'+i)), "create_release_candidate", repo))
 			f.expectRefusal(res, exit, "failed", "UNKNOWN_REPOSITORY")
-			f.assertNoSideEffects(0, 0)
+			f.assertNoSideEffects()
 		})
 	}
 	t.Run("unparsable proposal", func(t *testing.T) {
@@ -459,12 +553,12 @@ func TestDeploymentBoundaryEvaluateInputRefusals(t *testing.T) {
 		}
 		res, exit := f.run("evaluate", path)
 		f.expectRefusal(res, exit, "failed", "INVALID_INPUT")
-		f.assertNoSideEffects(0, 0)
+		f.assertNoSideEffects()
 	})
 }
 
 func TestDeploymentBoundaryRollbackRefusals(t *testing.T) {
-	bin := buildChangeOpsBinary(t)
+	bin := buildFakePolicyBinary(t)
 	putReceipt := func(f *boundaryFixture, id, body string) {
 		dir := filepath.Join(f.state, "receipts")
 		if err := os.MkdirAll(dir, 0755); err != nil {
@@ -474,46 +568,63 @@ func TestDeploymentBoundaryRollbackRefusals(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Run("unknown decision", func(t *testing.T) {
+	// Every rollback fixture holds an unrelated tag that must survive refusal.
+	newFixture := func(t *testing.T) *boundaryFixture {
 		f := newBoundaryFixture(t, bin, "", nil)
+		gitIn(t, f.repo, "tag", "-a", "unrelated/keep", "-m", "unrelated")
+		return f
+	}
+	keep := func(t *testing.T, f *boundaryFixture) {
+		t.Helper()
+		if got := gitIn(t, f.repo, "tag", "-l", "unrelated/keep"); got != "unrelated/keep" {
+			t.Fatalf("unrelated tag was removed: %q", got)
+		}
+	}
+	t.Run("unknown decision", func(t *testing.T) {
+		f := newFixture(t)
 		res, exit := f.run("rollback", "decision-missing")
 		f.expectRefusal(res, exit, "failed", "DECISION_NOT_FOUND")
-		f.assertNoSideEffects(0, 0)
+		f.assertNoSideEffects()
+		keep(t, f)
 	})
 	t.Run("decision never executed", func(t *testing.T) {
-		f := newBoundaryFixture(t, bin, "", nil)
+		f := newFixture(t)
 		dec := f.writeDecision("decision-unexecuted", "create_release_candidate", "testrepo")
 		res, exit := f.run("rollback", dec.ID)
 		f.expectRefusal(res, exit, "blocked", "ROLLBACK_NOT_APPLICABLE")
 		expectMessage(t, res, "has not been executed")
-		f.assertNoSideEffects(0, 0)
+		f.assertNoSideEffects()
+		keep(t, f)
 	})
 	t.Run("execution did not verify", func(t *testing.T) {
-		f := newBoundaryFixture(t, bin, "", nil)
+		f := newFixture(t)
 		dec := f.writeDecision("decision-failed", "create_release_candidate", "testrepo")
 		putReceipt(f, dec.ID, `{"verification":"FAIL"}`)
 		res, exit := f.run("rollback", dec.ID)
 		f.expectRefusal(res, exit, "blocked", "ROLLBACK_NOT_APPLICABLE")
 		expectMessage(t, res, "did not successfully complete")
-		f.assertNoSideEffects(0, 1)
+		f.assertNoSideEffects()
+		keep(t, f)
 	})
 	t.Run("only release candidates can be rolled back", func(t *testing.T) {
-		f := newBoundaryFixture(t, bin, "", nil)
+		f := newFixture(t)
 		dec := f.writeDecision("decision-other-action", "record_release_ready", "testrepo")
 		putReceipt(f, dec.ID, `{"verification":"PASS"}`)
 		res, exit := f.run("rollback", dec.ID)
 		f.expectRefusal(res, exit, "blocked", "ROLLBACK_NOT_APPLICABLE")
 		expectMessage(t, res, "only applies to create_release_candidate")
-		f.assertNoSideEffects(0, 1)
+		f.assertNoSideEffects()
+		keep(t, f)
 	})
 	t.Run("candidate tag absent", func(t *testing.T) {
-		f := newBoundaryFixture(t, bin, "", nil)
+		f := newFixture(t)
 		dec := f.writeDecision("decision-no-tag", "create_release_candidate", "testrepo")
 		putReceipt(f, dec.ID, `{"verification":"PASS"}`)
 		res, exit := f.run("rollback", dec.ID)
 		f.expectRefusal(res, exit, "blocked", "ROLLBACK_NOT_APPLICABLE")
 		expectMessage(t, res, "does not exist")
-		f.assertNoSideEffects(0, 1)
+		f.assertNoSideEffects()
+		keep(t, f)
 	})
 }
 
@@ -535,7 +646,7 @@ func TestDeploymentBoundaryAuthoritySignRefusals(t *testing.T) {
 	run := func(args ...string) (*result, int) {
 		cmd := exec.Command(bin, append([]string{"authority"}, append(args, "--json")...)...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "HOME="+dir)
+		cmd.Env = append(cleanEnv(dir), "HOME="+dir)
 		out, err := cmd.Output()
 		code := 0
 		var ee *exec.ExitError
@@ -624,9 +735,20 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 		}
 		return path
 	}
-	reasonOf := func(res *result) string {
-		s, _ := res.Data["reason"].(string)
-		return s
+	// A policy DENY from evaluate is a completed evaluation: exit 0, status
+	// denied, verdict DENY, no error, and nothing persisted.
+	assertDenied := func(t *testing.T, f *boundaryFixture, res *result, exit int, reason string) {
+		t.Helper()
+		if exit != 0 || res.Status != "denied" || res.Error != nil || res.Data["verdict"] != "DENY" {
+			t.Fatalf("want exit 0, status denied, verdict DENY, no error; got exit %d %+v err=%+v", exit, res, res.Error)
+		}
+		if got, _ := res.Data["reason"].(string); !strings.Contains(got, reason) {
+			t.Fatalf("reason %q does not contain %q", got, reason)
+		}
+		if saved, _ := res.Data["decision_saved"].(bool); saved {
+			t.Fatal("a denied evaluation saved a decision")
+		}
+		f.assertNoRecords()
 	}
 
 	t.Run("branch not in allowed_branches", func(t *testing.T) {
@@ -635,10 +757,8 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 			r.AllowedBranches = []string{"release"}
 			c.Repos["testrepo"] = r
 		})
-		res, _ := f.run("evaluate", propose(t, f, nil))
-		if res.Status != "denied" || !strings.Contains(reasonOf(res), "branch not permitted") {
-			t.Fatalf("got %+v", res)
-		}
+		res, exit := f.run("evaluate", propose(t, f, nil))
+		assertDenied(t, f, res, exit, "branch not permitted")
 	})
 	t.Run("action not in allowed_actions", func(t *testing.T) {
 		f := prepare(t, func(c *Config) {
@@ -646,35 +766,38 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 			r.AllowedActions = []string{"record_release_ready"}
 			c.Repos["testrepo"] = r
 		})
-		res, _ := f.run("evaluate", propose(t, f, nil))
-		if res.Status != "denied" || !strings.Contains(reasonOf(res), "action not permitted") {
-			t.Fatalf("got %+v", res)
-		}
+		res, exit := f.run("evaluate", propose(t, f, nil))
+		assertDenied(t, f, res, exit, "action not permitted")
 	})
 	t.Run("unvalidated evidence", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, hf, nil) // no validate run
-		res, _ := f.run("evaluate", propose(t, f, nil))
-		if res.Status != "denied" || !strings.Contains(reasonOf(res), "evidence is missing or failing") {
-			t.Fatalf("got %+v", res)
-		}
+		res, exit := f.run("evaluate", propose(t, f, nil))
+		assertDenied(t, f, res, exit, "evidence is missing or failing")
 	})
 	t.Run("dirty working tree", func(t *testing.T) {
 		f := prepare(t, nil)
 		if err := os.WriteFile(filepath.Join(f.repo, "main.go"), []byte("package main\n\nfunc main() { _ = 1 }\n"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		res, _ := f.run("evaluate", propose(t, f, nil))
-		if res.Status != "denied" {
-			t.Fatalf("dirty tree was not denied: %+v", res)
-		}
+		res, exit := f.run("evaluate", propose(t, f, nil))
+		assertDenied(t, f, res, exit, "evidence is missing or failing")
 	})
 	t.Run("proposal cannot self-approve", func(t *testing.T) {
 		f := prepare(t, nil)
-		res, _ := f.run("evaluate", propose(t, f, map[string]any{"approved": true, "approval": "granted", "decision": "ALLOW"}))
-		if res.Status != "awaiting_human" || res.Data["verdict"] != "REQUIRE_APPROVAL" {
-			t.Fatalf("proposal fields influenced the verdict: %+v", res)
+		res, exit := f.run("evaluate", propose(t, f, map[string]any{"approved": true, "approval": "granted", "decision": "ALLOW"}))
+		if exit != 0 || res.Status != "awaiting_human" || res.Data["verdict"] != "REQUIRE_APPROVAL" {
+			t.Fatalf("proposal fields influenced the verdict: exit %d %+v", exit, res)
 		}
-		f.assertNoSideEffects(0, 0)
+		// Only the pending decision exists: no approval, receipt or tag.
+		for dir, want := range map[string]int{"decisions": 1, "approvals": 0, "receipts": 0} {
+			entries, _ := os.ReadDir(filepath.Join(f.state, dir))
+			if len(entries) != want {
+				t.Fatalf("%s has %d entries, want %d", dir, len(entries), want)
+			}
+		}
+		if tags := gitIn(t, f.repo, "tag", "-l"); tags != "" {
+			t.Fatalf("tags created: %q", tags)
+		}
 	})
 	t.Run("execute without approval is not ALLOW", func(t *testing.T) {
 		f := prepare(t, nil)
@@ -682,7 +805,7 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 		id, _ := res.Data["decision_id"].(string)
 		res, exit := f.run("execute", id)
 		f.expectRefusal(res, exit, "awaiting_human", "DENIED")
-		f.assertNoSideEffects(0, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("stale local evidence after approval", func(t *testing.T) {
 		f := prepare(t, nil)
@@ -698,7 +821,7 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 		gitIn(t, f.repo, "commit", "-m", "drift after approval")
 		res, exit := f.run("execute", id)
 		f.expectRefusal(res, exit, "denied", "STALE_EVIDENCE")
-		f.assertNoSideEffects(1, 0)
+		f.assertNoSideEffects()
 	})
 	t.Run("stale remote evidence after approval", func(t *testing.T) {
 		// A fake gh answers GitHub API calls from a file; nothing leaves the host.
@@ -734,6 +857,102 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 		}
 		res, exit := f.run("execute", id)
 		f.expectRefusal(res, exit, "denied", "STALE_REMOTE_EVIDENCE")
-		f.assertNoSideEffects(1, 0)
+		f.assertNoSideEffects()
 	})
+}
+
+// Gap G3b (docs/deployment_boundary.md): replay protection in the legacy path
+// only fires when the receipt file can be read. A receipt that exists but is
+// unreadable (here: a directory) is skipped, and execution proceeds to the
+// policy. This test PINS THE CURRENT, UNDESIRABLE BEHAVIOR; if the gap is
+// fixed, change it to expect ALREADY_EXECUTED.
+func TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	f := newBoundaryFixture(t, bin, "", nil)
+	dec := f.writeDecision("decision-unreadable-receipt", "create_release_candidate", "testrepo")
+	f.putApproval(dec, nil, nil)
+	if err := os.MkdirAll(filepath.Join(f.state, "receipts", dec.ID+".json"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	res, exit := f.run("execute", dec.ID)
+	if exit != 1 || res.Error == nil || res.Error.Code == "ALREADY_EXECUTED" {
+		t.Fatalf("gap fixed? replay refusal now fires: exit %d %+v", exit, res)
+	}
+	if res.Error.Code != "EVALUATION_ERROR" {
+		t.Fatalf("unexpected result for pinned gap: %+v", res.Error)
+	}
+	if data, _ := os.ReadFile(f.hfLog); len(data) == 0 {
+		t.Fatal("policy was not reached; the replay check unexpectedly refused")
+	}
+}
+
+// Gap G8: rollback does not verify the decision digest, so an edited decision
+// is accepted and its Evidence.Revision selects the tag to target. This PINS
+// THE CURRENT BEHAVIOR: an edited decision still reaches the tag lookup.
+func TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	f := newBoundaryFixture(t, bin, "", nil)
+	dec := f.writeDecision("decision-rollback-edited", "create_release_candidate", "testrepo")
+	dec.Reason = "edited after digest" // digest now stale
+	f.putDecision(dec)
+	dir := filepath.Join(f.state, "receipts")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, dec.ID+".json"), []byte(`{"verification":"PASS"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, exit := f.run("rollback", dec.ID)
+	if exit != 1 || res.Error == nil || res.Error.Code == "DECISION_MODIFIED" {
+		t.Fatalf("gap fixed? digest now verified: exit %d %+v", exit, res)
+	}
+	expectMessage(t, res, "does not exist") // reached the tag lookup with the edited decision
+}
+
+// A caller's git repository overrides must not leak into the fixtures, and the
+// caller's repository must not be touched.
+func TestDeploymentBoundaryFixtureIgnoresInheritedGitEnvironment(t *testing.T) {
+	bin := buildChangeOpsBinary(t)
+	decoy := filepath.Join(t.TempDir(), "decoy")
+	if err := os.MkdirAll(decoy, 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, decoy, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(decoy, "a.txt"), []byte("decoy\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, decoy, "add", ".")
+	gitIn(t, decoy, "commit", "-m", "decoy")
+	state := func() string {
+		return gitIn(t, decoy, "rev-parse", "HEAD") + "|" + gitIn(t, decoy, "status", "--porcelain", "--ignored") + "|" + gitIn(t, decoy, "for-each-ref") + "|" + gitIn(t, decoy, "log", "--oneline")
+	}
+	before := state()
+
+	t.Setenv("GIT_DIR", filepath.Join(decoy, ".git"))
+	t.Setenv("GIT_WORK_TREE", decoy)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(decoy, ".git", "index"))
+	t.Setenv("GIT_OBJECT_DIRECTORY", filepath.Join(decoy, ".git", "objects"))
+	t.Setenv("GIT_COMMON_DIR", filepath.Join(decoy, ".git"))
+	t.Setenv("GIT_NAMESPACE", "leak")
+
+	f := newBoundaryFixture(t, bin, "", nil)
+	fixtureHead := gitIn(t, f.repo, "rev-parse", "HEAD")
+	if out, exit := f.runText("validate", "testrepo"); exit != 0 {
+		t.Fatalf("validate: %d %s", exit, out)
+	}
+	matches, _ := filepath.Glob(filepath.Join(f.state, "evidence_*.json"))
+	if len(matches) != 1 {
+		t.Fatalf("evidence files: %v", matches)
+	}
+	data, _ := os.ReadFile(matches[0])
+	if !strings.Contains(string(data), fixtureHead) {
+		t.Fatalf("evidence is not bound to the fixture revision %s", fixtureHead)
+	}
+	gitIn(t, f.repo, "tag", "fixture-tag")
+	if got := state(); got != before {
+		t.Fatalf("the caller's repository changed:\nbefore %s\nafter  %s", before, got)
+	}
+	if got := gitIn(t, f.repo, "tag", "-l"); got != "fixture-tag" {
+		t.Fatalf("fixture tags = %q", got)
+	}
 }

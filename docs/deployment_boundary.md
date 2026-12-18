@@ -13,7 +13,7 @@ Task record: `verify_deployment_boundary`.
 
 | Prerequisite | Requirement | Evidence |
 | --- | --- | --- |
-| Go toolchain (source builds) | Go 1.21 or newer; CI builds with 1.21 | `go.mod:3`, `.github/workflows/ci.yml:25` |
+| Go toolchain (source builds) | Go 1.21 or newer; CI builds with 1.21 | `go.mod:3`, `.github/workflows/ci.yml:23` |
 | C toolchain (protected authority storage) | `CGO_ENABLED=1` with a C compiler. Without cgo, authority storage refuses at runtime | `internal/authority/sqlite_nocgo.go`, `TestWithoutCGORefusesAuthorityStorage`, `.github/workflows/release.yml:101` |
 | Platform | linux/amd64 is the only verified release platform. Authority storage refuses on Windows. `python-stdlib` validation refuses on Windows | `.github/workflows/release.yml:67-72`, `internal/authority/paths_windows.go`, `adapter/main.go:535` |
 | HowlFrame | HowlFrame 0.1.x whose `--version` reports `HFBC format: 1`, on `PATH` or named by `HOWLFRAME_BIN`. Other versions or formats are refused | `adapter/main.go:31-70`, `adapter/main.go:801-808`, `TestHowlFrameCompatibility_*` (`adapter/main_test.go`, `adapter/interop_test.go:70-83`) |
@@ -21,29 +21,45 @@ Task record: `verify_deployment_boundary`.
 | Git | `git` on `PATH`; validated repositories need a committed HEAD and a clean working tree | `adapter/main.go:538-545`, `TestValidationPublicMissingRepositoryFailsActionably` |
 | Python profile only | `python3` and `git` on `PATH`; trusted repository tests; no sandbox | `adapter/python_validation.go:96`, `TestPython*` |
 | GitHub (optional) | `gh` on `PATH` only when a repo has a `github.com` `origin`; remote evidence is skipped otherwise | `adapter/main.go:368-390` |
-| Configuration | JSON file found via `HOWLCHANGEOPS_CONFIG` / `CHANGEOPS_CONFIG`, then `$XDG_CONFIG_HOME/howlchangeops/howlchangeops-config.json`, then `config/` in the working directory. No configuration means `CONFIG_UNAVAILABLE` | `adapter/interop.go:121-137`, `adapter/main.go:784`, `TestConfigCandidatesPreferExplicitThenXDG`, `TestJSONEnvelopesWithoutConfiguration` |
+| Configuration | A set `HOWLCHANGEOPS_CONFIG` (or `CHANGEOPS_CONFIG`) is used alone and disables every fallback (`adapter/interop.go:122-127`); otherwise JSON file found via `HOWLCHANGEOPS_CONFIG` / `CHANGEOPS_CONFIG`, then `$XDG_CONFIG_HOME/howlchangeops/howlchangeops-config.json`, then `config/` in the working directory. No configuration means `CONFIG_UNAVAILABLE` | `adapter/interop.go:121-137`, `adapter/main.go:784`, `TestConfigCandidatesPreferExplicitThenXDG`, `TestJSONEnvelopesWithoutConfiguration` |
 | Per-repo configuration | `path`, `allowed_branches`, `allowed_actions`, `validation_profile` (`go` or `python-stdlib`; anything else is refused) | `adapter/main.go:97-107`, `adapter/main.go:533`, `TestUnsupportedProfilePublicCommands` |
 | Credentials: approval key | A readable file named by `HOWLCHANGEOPS_APPROVAL_KEY_FILE` (or `CHANGEOPS_APPROVAL_KEY_FILE`), outside the repository. Without it `approve` and `execute` are refused | `adapter/main.go:300-313`, `adapter/main.go:1086`, `adapter/main.go:1188`, `TestDeploymentBoundaryApproveRefusals`, `TestDeploymentBoundaryExecuteRefusals` |
 | Credentials: GitHub | Whatever `gh` is already authenticated with; HowlChangeOps stores none | `adapter/main.go:361-366` |
-| State directory | `HOWLCHANGEOPS_BASE` (or `CHANGEOPS_BASE`), else `.howlchangeops` in the working directory. Holds decisions, approvals, receipts and history | `adapter/main.go:228-247` |
+| State directory | `HOWLCHANGEOPS_BASE` (or `CHANGEOPS_BASE`), else an existing `.howlchangeops`, else an existing legacy `.changeops`, in the working directory (`adapter/main.go:229-236`). Holds decisions, approvals, receipts and history | `adapter/main.go:228-247` |
 | Host trust | The binary, policy, configuration, key file and state directory must not be writable by the proposer. This is an assumption, not an enforced check | `docs/threat_model.md`, [Gaps](#gaps) G2, G3 |
 
 ## Refusal paths
 
-"Refusal" means the CLI exits 1 with the status and error code shown (visible
-with `--json`). Tests named `TestDeploymentBoundary*` live in
+"Refusal" means the command stops with exit code 1 and the status and error
+code shown (visible with `--json`). This is distinct from a policy verdict:
+`evaluate` that completes with a policy `DENY` exits 0 with status `denied`,
+verdict `DENY` and no error, and persists no decision (`adapter/main.go:1056`,
+`adapter/interop.go` `verdictStatus`); `execute` that receives a non-`ALLOW`
+verdict exits 1 (`adapter/main.go:1220-1236`). Tests named `TestDeploymentBoundary*` live in
 `adapter/deployment_boundary_test.go`. They run the built CLI against fixtures
 under `t.TempDir()` only (temporary git repository, config, state, home and key;
 fake `HowlFrame` or fake `gh` scripts; no network, no real credentials). Tests
 that use the real policy build it from `src/howlchangeops.howl` into the test
 directory and need `howlframe` on `PATH` or in `~/.local/bin`.
 
+Fixture isolation: every git and CLI subprocess runs with all inherited `GIT_*`
+variables removed, git config pinned to `/dev/null`, and
+`GIT_CEILING_DIRECTORIES` set to the fixture root (`cleanEnv`);
+`TestDeploymentBoundaryFixtureIgnoresInheritedGitEnvironment` points `GIT_DIR`,
+`GIT_WORK_TREE` and related variables at a decoy repository and asserts it is
+unchanged. Fixtures that use the fake HowlFrame install a placeholder
+`howlchangeops.hfbc` beside the executable, so the fake would be invoked if the
+policy were attempted; an empty invocation log therefore proves it was not.
+Refusal tests snapshot the sha256 of every decision, approval and receipt plus
+the tag list before the command and require them byte-identical afterwards.
+Fixtures skip on Windows (POSIX `sh` fake scripts).
+
 ### Startup and model gates
 
 | Documented claim | Code | Test |
 | --- | --- | --- |
 | No configuration: `CONFIG_UNAVAILABLE` | `adapter/main.go:784` | `TestJSONEnvelopesWithoutConfiguration` (`adapter/interop_test.go:171`) |
-| Unknown `authorization_model` is blocked, no downgrade | `adapter/main.go:790-792` | `TestModelBUnavailableFailsClosedBeforeLegacyPaths` (`adapter/authorization_mode_test.go:13`) |
+| Unknown `authorization_model` is blocked, no downgrade | `adapter/main.go:790-792` | `TestModelBUnavailableFailsClosedBeforeLegacyPaths` (`adapter/authorization_mode_test.go:12`) |
 | `model_b` blocks `approve` and `execute` regardless of env (`INDEPENDENT_AUTHORIZATION_UNAVAILABLE`) | `adapter/main.go:793-799` | same test, including a caller-selected `HOWLCHANGEOPS_AUTHORITY_LEDGER` |
 | Incompatible or missing HowlFrame blocks plan, dogfood, evaluate, execute (`HOWLFRAME_INCOMPATIBLE`) | `adapter/main.go:801-808` | `TestHowlFrameCompatibility_*`, `TestJSONEnvelopesWithoutConfiguration` (accepts this code) |
 | Missing installed policy fails evaluation; cwd policy cannot shadow | `adapter/main.go:610-630`, `adapter/main.go:636-643` | `TestPolicyBesideResolvedExecutablePublicCommand` |
@@ -86,7 +102,7 @@ directory and need `howlframe` on `PATH` or in `~/.local/bin`.
 | --- | --- | --- |
 | Unknown decision refused (`DECISION_NOT_FOUND`) | `adapter/main.go:1153` | `TestDeploymentBoundaryExecuteRefusals/unknown_decision` |
 | Edited decision refused (`DECISION_MODIFIED`) | `adapter/main.go:1157-1159` | `.../modified_decision` |
-| Replay refused once a receipt exists, whatever its verdict or readability (`ALREADY_EXECUTED`) | `adapter/main.go:1166-1177` | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`; shell replay scenario in `tests/adversarial_test.sh` |
+| Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); an unreadable receipt bypasses it (gap G3) | `adapter/main.go:1166-1177` | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck` (pins the bypass); shell replay scenario in `tests/adversarial_test.sh` |
 | Decision for a repo absent from the trusted config refused (`UNKNOWN_REPOSITORY`) | `adapter/main.go:1179-1182` | `.../repository_not_in_trusted_configuration` |
 | No approval key: refused (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1188-1190` | `.../approval_key_not_configured` |
 | Forged or edited approval refused (`APPROVAL_INVALID`) | `adapter/main.go:1197-1206` | `.../approval_signature_forged`, `.../approval_edited_after_signing`; shell scenarios 1 and 2 in `tests/adversarial_test.sh` |
@@ -102,6 +118,7 @@ directory and need `howlframe` on `PATH` or in `~/.local/bin`.
 | Unknown decision refused | `adapter/main.go:1404` | `TestDeploymentBoundaryRollbackRefusals/unknown_decision` |
 | Only executed decisions (`ROLLBACK_NOT_APPLICABLE`) | `adapter/main.go:1414-1416` | `.../decision_never_executed` |
 | Only decisions whose execution verified `PASS` | `adapter/main.go:1419-1421` | `.../execution_did_not_verify` |
+| Rollback verifies no decision digest; an edited decision is accepted (gap G8) | `adapter/main.go:1406-1409` | `TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest` (pins the gap) |
 | Only `create_release_candidate` decisions | `adapter/main.go:1423-1425` | `.../only_release_candidates_can_be_rolled_back` |
 | Only when the candidate tag exists | `adapter/main.go:1438-1440` | `.../candidate_tag_absent` |
 
@@ -109,7 +126,7 @@ directory and need `howlframe` on `PATH` or in `~/.local/bin`.
 
 | Documented claim | Code | Test |
 | --- | --- | --- |
-| `authority execute` refuses every real action before touching ledger, approval or git; only `synthetic_action` runs, labelled `synthetic_protocol_only` | `adapter/authority.go:283-288` (`synthetic_action` check at `:286`) | `TestAuthorityCLIProtectedActionsUnavailable` (`adapter/authorization_mode_test.go:57`), `TestModelBCriterion*` (`adapter/model_b_acceptance_test.go`) |
+| `authority execute` refuses every real action before touching ledger, approval or git; only `synthetic_action` runs, labelled `synthetic_protocol_only` | `adapter/authority.go:283-288` (`synthetic_action` check at `:286`) | `TestAuthorityCLIProtectedActionsUnavailable` (`adapter/authorization_mode_test.go:55`), `TestModelBCriterion*` (`adapter/model_b_acceptance_test.go`) |
 | `authority sign` without a terminal or `--yes` is refused; `--deny` refuses; `--yes` is caller confirmation, not authentication | `adapter/authority.go:197-199`, `adapter/authority.go:216-218` | `TestDeploymentBoundaryAuthoritySignRefusals`; README "Model B deployment status" |
 | Forged, expired, replayed, tampered, unavailable-authority approvals refused by the ledger/executor | `internal/authority/executor.go`, `internal/authority/ledger.go`, `internal/approval/verify.go` | `internal/authority/*_test.go`, `internal/approval/verify_test.go`, `TestModelBCriterion1` to `9` |
 | Ledger refuses unsafe paths, missing/corrupt storage, no-cgo, Windows | `internal/authority/ledger.go`, `internal/authority/paths_*.go`, `internal/authority/sqlite_nocgo.go` | `internal/authority/storage_test.go`, `TestWithoutCGORefusesAuthorityStorage` |
@@ -133,7 +150,7 @@ These are documented observations. None was changed as part of this task.
   prompt-injected callers, not a same-UID attacker.
 * **G3. Local state is trusted, not protected.** Replay protection in the legacy
   path is the presence of `receipts/<id>.json` in the state directory
-  (`adapter/main.go:1166-1177`); deleting it permits a second execution. Configuration,
+  (`adapter/main.go:1166-1177`); deleting it permits a second execution, and a receipt that exists but cannot be read (for example a directory at that path) skips the check entirely because the guard is `if recData, err := os.ReadFile(receiptFile); err == nil` (`adapter/main.go:1168`). Verified: execution then proceeds to the policy (`TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck` pins this current behavior; change it when fixed). Configuration,
   policy and key files are not permission-checked. `docs/threat_model.md` states
   these as host-trust assumptions; no code enforces them.
 * **G4. `executeModelB` is unreachable.** `adapter/authority.go:361` is called
@@ -148,10 +165,22 @@ These are documented observations. None was changed as part of this task.
   and (integration) use `/tmp/mock_remote_head`. The `TestDeploymentBoundary*`
   tests above cover the same refusals without those side effects; the scripts
   were not changed.
-* **G6. Short-revision slicing.** The execute and rollback paths slice
-  `CurrentRevision[:7]` / `Evidence.Revision[:7]` without a length guard
-  (`adapter/main.go:1246`, `:1432`). A hand-edited decision with a short revision
-  would panic rather than refuse. Not exercised by a test; recorded only.
+* **G6. Short-revision slicing.** `rev[:7]` is applied without a length guard in
+  `gatherRemoteEvidence` (`adapter/main.go:396`, reachable when the repo has a
+  GitHub `origin` and no usable HEAD), in `gatherEvidence` (`adapter/main.go:476`,
+  repo without a usable HEAD) and in `rollback` (`adapter/main.go:1432`, from the
+  unverified decision's `Evidence.Revision`; see G8). These would panic rather
+  than refuse. The execute path (`adapter/main.go:1246`) slices the live
+  `rev-parse` result, not the decision, so it is not driven by an edited
+  decision. Not exercised by a test; recorded only.
 * **G7. Release archives are linux/amd64 only.** Windows and macOS builds are
   intentionally not published (`.github/workflows/release.yml:67-72`), so there
   is no supported deployment prerequisite set for them.
+* **G8. Rollback does not verify the decision digest.** `rollback` parses the
+  decision (`adapter/main.go:1406-1409`) but, unlike `approve` (`:1081`) and
+  `execute` (`:1157`), never compares `dec.Digest`. An edited decision, including
+  `Evidence.Revision`, therefore chooses the tag that rollback targets (the
+  subsequent policy evaluation and approval still apply). Pinned by
+  `TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest`. Suggested follow-up
+  fix, together with G1: add the digest check to rollback and reject empty or
+  short revisions before slicing.

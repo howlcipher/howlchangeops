@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-* Add `docs/deployment_boundary.md` (deployment prerequisites, refusal paths mapped to code and tests, recorded gaps) and `TestDeploymentBoundary*` regression tests that drive the built CLI against isolated fixtures: approve/execute/rollback/evaluate refusals, real-policy branch, action, self-approval and stale local/remote evidence gates, and `authority sign` confirmation refusals. No behavior change.
+* Add `docs/deployment_boundary.md` (deployment prerequisites, refusal paths mapped to code and tests, recorded gaps) and `TestDeploymentBoundary*` regression tests that drive the built CLI against isolated fixtures: approve/execute/rollback/evaluate refusals, real-policy branch, action, self-approval and stale local/remote evidence gates, and `authority sign` confirmation refusals. No behavior change. Fixtures clear inherited `GIT_*` variables, install a placeholder policy so fake-runtime logs are meaningful, snapshot state byte-for-byte, and pin newly recorded gaps (unreadable-receipt replay bypass, rollback without digest verification).
 * Register canonical HowlProject placement and verify it in CI.
 * Restore unconditional Model B execution refusal despite caller-selected ledger
   environment variables. Refuse all real lower-level `authority execute` actions
