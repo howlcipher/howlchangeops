@@ -297,6 +297,23 @@ func validateActionName(action string) error {
 	return nil
 }
 
+// writeTempProposal writes the proposal handed to HowlFrame. A failed write
+// fails the command before the policy runs, so stale contents are never evaluated.
+func writeTempProposal(path string, data []byte) {
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		os.Remove(path)
+		die("failed", "PROPOSAL_WRITE_FAILED", "Cannot write temporary proposal %s: %v", path, err)
+	}
+}
+
+// removeTempProposal removes a temporary proposal. A missing file is fine; any
+// other failure is reported on stderr and does not change the command result.
+func removeTempProposal(path string) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "warning: cannot remove temporary proposal %s: %v\n", path, err)
+	}
+}
+
 func getApprovalKey() []byte {
 	keyFile := os.Getenv("HOWLCHANGEOPS_APPROVAL_KEY_FILE")
 	if keyFile == "" {
@@ -889,7 +906,7 @@ func main() {
 		for _, act := range actions {
 			prop := Proposal{Action: act, Repo: repoID, Reason: "plan simulation"}
 			propData, _ := json.Marshal(prop)
-			os.WriteFile(tmpProp, propData, 0644)
+			writeTempProposal(tmpProp, propData)
 
 			res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
 			if err != nil {
@@ -940,11 +957,12 @@ func main() {
 
 		tmpProp := filepath.Join(baseDir, "tmp_dogfood_proposal.json")
 		propData, _ := json.Marshal(prop)
-		os.WriteFile(tmpProp, propData, 0644)
+		writeTempProposal(tmpProp, propData)
+		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
 
 		fmt.Println("4. Evaluating proposal through HowlFrame policy...")
 		res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
-		os.Remove(tmpProp) // explicit: die and os.Exit skip deferred calls
+		removeTempProposal(tmpProp) // explicit: die and os.Exit skip deferred calls
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Evaluation error: %v", err)
 		}
@@ -1220,10 +1238,10 @@ func main() {
 		// Write proposal back to a temp file for HowlFrame
 		tmpProp := filepath.Join(baseDir, "tmp_proposal.json")
 		propData, _ := json.Marshal(dec.Proposal)
-		os.WriteFile(tmpProp, propData, 0644)
-		// Remove explicitly: die and os.Exit below skip deferred calls (gap G9).
+		writeTempProposal(tmpProp, propData)
+		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
 		res, err := invokeHowlFrame(tmpProp, dec.Evidence, rtEv, repoCfg)
-		os.Remove(tmpProp)
+		removeTempProposal(tmpProp) // explicit: die and os.Exit skip deferred calls (gap G9)
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Execution evaluation error: %v", err)
 		}
@@ -1462,11 +1480,13 @@ func main() {
 
 		tmpProp := filepath.Join(baseDir, "tmp_rollback_proposal.json")
 		propData, _ := json.Marshal(rbProp)
-		os.WriteFile(tmpProp, propData, 0644)
 
+		// Gather evidence before creating the file: gatherEvidence can panic (gap G6).
 		ev, rtEv := gatherEvidence(dec.Proposal.Repo, repoCfg.Path, repoCfg, configDigest)
+		writeTempProposal(tmpProp, propData)
+		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
 		res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
-		os.Remove(tmpProp) // explicit: die and os.Exit skip deferred calls
+		removeTempProposal(tmpProp) // explicit: die and os.Exit skip deferred calls
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Rollback evaluation error: %v", err)
 		}

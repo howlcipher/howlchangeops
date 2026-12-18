@@ -116,7 +116,7 @@ func newBoundaryFixture(t *testing.T, bin, realHowlFrame string, cfgMutate func(
 	} else {
 		f.hfLog = filepath.Join(root, "howlframe-run.log")
 		f.hfBin = filepath.Join(root, "fake_howlframe")
-		script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'HowlFrame 0.1.0'; echo 'HFBC format: 1'; exit 0; fi\necho \"$@\" >> '" + f.hfLog + "'\nexit 1\n"
+		script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'HowlFrame 0.1.0'; echo 'HFBC format: 1'; exit 0; fi\necho \"$@\" >> '" + f.hfLog + "'\nif [ -s \"$5\" ]; then echo \"PROPOSAL_READABLE $5\" >> '" + f.hfLog + "'; else echo \"PROPOSAL_MISSING $5\" >> '" + f.hfLog + "'; fi\nexit 1\n"
 		if err := os.WriteFile(f.hfBin, []byte(script), 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -292,18 +292,25 @@ func diffSnap(before, after map[string]string) string {
 	return strings.Join(diffs, ", ")
 }
 
+// assertStateUnchanged fails if the last command changed any decision, approval,
+// receipt or tag (byte-for-byte). It does not look at the policy invocation log.
+func (f *boundaryFixture) assertStateUnchanged() {
+	f.t.Helper()
+	if f.before == nil {
+		f.t.Fatal("assertStateUnchanged without a preceding command")
+	}
+	if d := diffSnap(f.before, f.snap()); d != "" {
+		f.t.Fatalf("refused command changed state: %s", d)
+	}
+}
+
 // assertNoSideEffects fails if the last command changed any decision, approval,
 // receipt or tag (byte-for-byte), or ran the HowlFrame runtime. The fake
 // HowlFrame is installed with a placeholder policy artifact, so it would have
 // been called had evaluation been attempted.
 func (f *boundaryFixture) assertNoSideEffects() {
 	f.t.Helper()
-	if f.before == nil {
-		f.t.Fatal("assertNoSideEffects without a preceding command")
-	}
-	if d := diffSnap(f.before, f.snap()); d != "" {
-		f.t.Fatalf("refused command changed state: %s", d)
-	}
+	f.assertStateUnchanged()
 	if f.hfLog != "" {
 		if data, err := os.ReadFile(f.hfLog); err == nil && len(data) > 0 {
 			f.t.Fatalf("policy ran although the refusal precedes it: %s", data)
@@ -1040,16 +1047,23 @@ func TestDeploymentBoundaryRollbackRefusesModifiedDecision(t *testing.T) {
 }
 
 // A failed policy evaluation exits through die(), which skips deferred
-// cleanup; the temporary proposal files must still be removed (G9, same root
-// cause in execute and rollback). The fake policy exits nonzero here.
+// cleanup; the temporary proposal file must still be removed (G9, same root
+// cause in execute and rollback), but only after the policy has read it. The
+// fake policy logs whether the proposal (argument 5 of `run`) was present and
+// non-empty at evaluation time, so premature removal fails these tests.
 func TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal(t *testing.T) {
 	bin := buildFakePolicyBinary(t)
-	noTemps := func(t *testing.T, f *boundaryFixture) {
+	assertCleanEvalError := func(t *testing.T, f *boundaryFixture) {
 		t.Helper()
+		f.assertStateUnchanged()
 		for _, n := range []string{"tmp_proposal.json", "tmp_rollback_proposal.json", "tmp_dogfood_proposal.json", "tmp_plan.json"} {
 			if _, err := os.Stat(filepath.Join(f.state, n)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("%s left behind: %v", n, err)
 			}
+		}
+		log, _ := os.ReadFile(f.hfLog)
+		if !strings.Contains(string(log), "PROPOSAL_READABLE ") || strings.Contains(string(log), "PROPOSAL_MISSING") {
+			t.Fatalf("proposal was not present and non-empty when the policy ran: %q", log)
 		}
 	}
 	t.Run("execute", func(t *testing.T) {
@@ -1058,26 +1072,91 @@ func TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal(t *testing.T) {
 		f.putApproval(dec, nil, nil)
 		res, exit := f.run("execute", dec.ID)
 		f.expectRefusal(res, exit, "failed", "EVALUATION_ERROR")
-		noTemps(t, f)
+		assertCleanEvalError(t, f)
 	})
 	t.Run("rollback", func(t *testing.T) {
-		f := newBoundaryFixture(t, bin, "", nil)
-		dec := f.writeDecision("decision-rb-evalerr", "create_release_candidate", "testrepo")
-		rev := gitIn(t, f.repo, "rev-parse", "HEAD")
-		dec.Evidence.Revision = rev
-		dec.Digest = computeDecisionDigest(dec)
-		f.putDecision(dec)
-		gitIn(t, f.repo, "tag", "howlchangeops/rc-"+rev[:7])
-		dir := filepath.Join(f.state, "receipts")
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, dec.ID+".json"), []byte(`{"verification":"PASS"}`), 0644); err != nil {
-			t.Fatal(err)
-		}
-		res, exit := f.run("rollback", dec.ID)
+		f := newRollbackReadyFixture(t, bin)
+		res, exit := f.run("rollback", "decision-rb-evalerr")
 		f.expectRefusal(res, exit, "failed", "EVALUATION_ERROR")
-		noTemps(t, f)
+		assertCleanEvalError(t, f)
+	})
+}
+
+// newRollbackReadyFixture holds an executed (PASS receipt) release-candidate
+// decision whose candidate tag exists, so rollback reaches the policy.
+func newRollbackReadyFixture(t *testing.T, bin string) *boundaryFixture {
+	t.Helper()
+	f := newBoundaryFixture(t, bin, "", nil)
+	dec := f.writeDecision("decision-rb-evalerr", "create_release_candidate", "testrepo")
+	rev := gitIn(t, f.repo, "rev-parse", "HEAD")
+	gitIn(t, f.repo, "tag", "howlchangeops/rc-"+rev[:7])
+	dir := filepath.Join(f.state, "receipts")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, dec.ID+".json"), []byte(`{"verification":"PASS"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// gatherEvidence can panic on a short revision (gap G6, still open). A panic in
+// rollback must not leave a temporary proposal behind: the file is created only
+// after evidence is gathered, and removed by a deferred call as well. A fake git
+// reports a 3-character HEAD to force the panic; all other git calls pass through.
+func TestDeploymentBoundaryRollbackPanicLeavesNoTempProposal(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	f := newRollbackReadyFixture(t, bin)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found")
+	}
+	dir := filepath.Join(f.home, "fakegit")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nif [ \"$1\" = rev-parse ] && [ \"$2\" = HEAD ]; then echo abc; exit 0; fi\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	f.extra = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")}
+	out, exit := f.runText("rollback", "decision-rb-evalerr")
+	if exit == 0 || !strings.Contains(out, "panic") {
+		t.Fatalf("expected the short-revision panic: exit %d, output %q", exit, out)
+	}
+	for _, n := range []string{"tmp_rollback_proposal.json", "tmp_proposal.json"} {
+		if _, err := os.Stat(filepath.Join(f.state, n)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s left behind after a panic: %v", n, err)
+		}
+	}
+	f.assertStateUnchanged()
+}
+
+// If the temporary proposal cannot be written, the command must fail before
+// invoking the policy rather than evaluate stale or missing contents. A
+// directory at the temp path makes the write fail deterministically.
+func TestDeploymentBoundaryProposalWriteFailureRefusesBeforePolicy(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	block := func(t *testing.T, f *boundaryFixture, name string) {
+		if err := os.MkdirAll(filepath.Join(f.state, name), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("execute", func(t *testing.T) {
+		f := newBoundaryFixture(t, bin, "", nil)
+		dec := f.writeDecision("decision-writefail", "create_release_candidate", "testrepo")
+		f.putApproval(dec, nil, nil)
+		block(t, f, "tmp_proposal.json")
+		res, exit := f.run("execute", dec.ID)
+		f.expectRefusal(res, exit, "failed", "PROPOSAL_WRITE_FAILED")
+		f.assertNoSideEffects()
+	})
+	t.Run("rollback", func(t *testing.T) {
+		f := newRollbackReadyFixture(t, bin)
+		block(t, f, "tmp_rollback_proposal.json")
+		res, exit := f.run("rollback", "decision-rb-evalerr")
+		f.expectRefusal(res, exit, "failed", "PROPOSAL_WRITE_FAILED")
+		f.assertNoSideEffects()
 	})
 }
 

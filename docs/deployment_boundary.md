@@ -178,24 +178,27 @@ elsewhere on this page predate these fixes and may be off by a few lines.
 
 * **G9. Denied or failed `execute` left `tmp_proposal.json` (fixed).**
   `os.Exit(1)` and `die` skip deferred functions, so the deferred removal never
-  ran. `execute` now removes `<state>/tmp_proposal.json` immediately after the
-  policy returns, before any exit path. The same pattern in `dogfood`
-  (`tmp_dogfood_proposal.json`) and `rollback` (`tmp_rollback_proposal.json`)
-  was fixed the same way. `plan` keeps its deferred removal; its exit paths
-  occur outside the temporary file's lifetime. Tests: the `execute without
-  approval is not ALLOW` subtest of `TestDeploymentBoundaryRealPolicyGates`
-  (now asserts the file is absent) and
-  `TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal` (execute and
-  rollback evaluation failures).
-
-* **G3 (part). Unreadable receipt bypassed replay protection (fixed).** The
-  guard was `if recData, err := os.ReadFile(receiptFile); err == nil`, so a
-  receipt that existed but could not be read (for example a directory at that
-  path) skipped the check. `execute` now refuses with `RECEIPT_UNREADABLE`
-  (status `denied`) for any read error other than "does not exist", before the
-  policy runs. Test: `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt`.
-  Deleting a receipt still permits re-execution, which remains the host-trust
-  assumption described under G3 below.
+  ran. `execute`, `rollback` and `dogfood` now remove their temporary proposal
+  (`tmp_proposal.json`, `tmp_rollback_proposal.json`,
+  `tmp_dogfood_proposal.json`) immediately after the policy returns, before any
+  exit path, and also keep a deferred removal that covers panics. `rollback`
+  gathers evidence before creating its file, because `gatherEvidence` can panic
+  (G6). `plan` keeps its deferred removal; its exit paths are outside the
+  file's lifetime. What is guaranteed: the file is removed on every normal
+  return and `die`/`os.Exit` path after the policy runs, and on a panic after it
+  is created. If the removal itself fails (other than "not found") a warning is
+  written to stderr and the command result is unchanged. Not guaranteed: a
+  SIGKILL or power loss between creation and removal leaves the file, which the
+  next run of the same command overwrites. If the temporary file cannot be
+  written, the command fails with `PROPOSAL_WRITE_FAILED` (status `failed`)
+  before the policy runs. Tests: the `execute without approval is not ALLOW`
+  subtest of `TestDeploymentBoundaryRealPolicyGates` (asserts the file is
+  absent), `TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal` (execute
+  and rollback; the fake policy records that the proposal was present and
+  non-empty when it ran, and state is unchanged),
+  `TestDeploymentBoundaryRollbackPanicLeavesNoTempProposal` and
+  `TestDeploymentBoundaryProposalWriteFailureRefusesBeforePolicy`. `dogfood`
+  shares the code pattern but has no test of its own.
 
 ## Gaps
 
@@ -238,7 +241,15 @@ These are documented observations that remain open.
   characters, for example a hand-edited decision with a short
   `Evidence.Revision` at `:1432`. The execute path (`adapter/main.go:1246`)
   slices the live `rev-parse` result, not the decision. Not exercised by a test;
-  recorded only.
+  recorded only. The short-revision panic remains unfixed: `rollback` now creates
+  its temporary proposal only after `gatherEvidence`, and `execute` and
+  `dogfood` keep a deferred removal, so a panic no longer leaves a temp file
+  (`TestDeploymentBoundaryRollbackPanicLeavesNoTempProposal`).
 * **G7. Release archives are linux/amd64 only.** Windows and macOS builds are
   intentionally not published (`.github/workflows/release.yml:67-72`), so there
   is no supported deployment prerequisite set for them.
+* **G10. `rollback` words an unreadable receipt as "not executed".** `rollback`
+  treats any error reading `receipts/<id>.json` as `ROLLBACK_NOT_APPLICABLE`
+  ("has not been executed"), including a receipt that exists but cannot be
+  read, whereas `execute` now reports `RECEIPT_UNREADABLE`. Both fail closed;
+  only the message differs. Not changed.
