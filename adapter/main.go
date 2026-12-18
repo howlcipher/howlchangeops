@@ -298,11 +298,37 @@ func validateActionName(action string) error {
 }
 
 // writeTempProposal writes the proposal handed to HowlFrame. A failed write
-// fails the command before the policy runs, so stale contents are never evaluated.
+// fails the command before the policy runs, so stale contents are never
+// evaluated, and it only ever removes a file this call created. Policy for an
+// existing entry at the path: a stale regular file (for example left by an
+// earlier SIGKILL) is replaced; anything else (directory, symlink, device) is
+// refused and left untouched, and a symlink is never followed.
 func writeTempProposal(path string, data []byte) {
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		os.Remove(path)
+	fail := func(err error) {
 		die("failed", "PROPOSAL_WRITE_FAILED", "Cannot write temporary proposal %s: %v", path, err)
+	}
+	if fi, err := os.Lstat(path); err == nil {
+		if !fi.Mode().IsRegular() {
+			fail(fmt.Errorf("path exists and is not a regular file (%s)", fi.Mode().Type()))
+		}
+		if err := os.Remove(path); err != nil {
+			fail(err)
+		}
+	} else if !os.IsNotExist(err) {
+		fail(err)
+	}
+	// O_EXCL also refuses to follow a symlink planted since the Lstat.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		fail(err)
+	}
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		os.Remove(path) // created by this call
+		fail(werr)
 	}
 }
 
@@ -894,7 +920,7 @@ func main() {
 		}
 
 		tmpProp := filepath.Join(baseDir, "tmp_plan.json")
-		defer os.Remove(tmpProp)
+		defer removeTempProposal(tmpProp)
 
 		fmt.Printf("Plan for repository: %s (revision: %s)\n", repoID, ev.Revision[:7])
 		fmt.Printf("Evidence Identity: %s\n", rtEv.EvidenceDigest[:16])
@@ -1189,9 +1215,20 @@ func main() {
 
 		// Replay protection - check existing receipts
 		receiptFile := filepath.Join(receiptsDir, decID+".json")
-		prevData, recErr := os.ReadFile(receiptFile)
+		// Lstat, not Stat: any entry at the path (file, directory, or a symlink,
+		// live or dangling) that is not a readable regular file fails closed (gap
+		// G3). A dangling symlink would otherwise look absent and the later
+		// receipt write would follow it.
+		var prevData []byte
+		var recErr error
+		if fi, lerr := os.Lstat(receiptFile); lerr != nil {
+			recErr = lerr
+		} else if !fi.Mode().IsRegular() {
+			die("denied", "RECEIPT_UNREADABLE", "DENIED: Receipt for decision %s exists but is not a regular file (%s)", decID, fi.Mode().Type())
+		} else {
+			prevData, recErr = os.ReadFile(receiptFile)
+		}
 		if recErr != nil && !os.IsNotExist(recErr) {
-			// A receipt exists but cannot be read: fail closed (gap G3).
 			die("denied", "RECEIPT_UNREADABLE", "DENIED: Receipt for decision %s exists but cannot be read: %v", decID, recErr)
 		}
 		if recErr == nil {

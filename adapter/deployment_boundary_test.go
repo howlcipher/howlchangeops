@@ -259,7 +259,13 @@ func (f *boundaryFixture) snap() map[string]string {
 		}
 		for _, e := range entries {
 			sum := "directory"
-			if !e.IsDir() {
+			if e.Type()&os.ModeSymlink != 0 {
+				target, err := os.Readlink(filepath.Join(dir, e.Name()))
+				if err != nil {
+					f.t.Fatal(err)
+				}
+				sum = "symlink to " + target
+			} else if !e.IsDir() {
 				data, err := os.ReadFile(filepath.Join(dir, e.Name()))
 				if err != nil {
 					f.t.Fatal(err)
@@ -1013,6 +1019,31 @@ func TestDeploymentBoundaryExecuteRefusesUnreadableReceipt(t *testing.T) {
 	f.assertNoSideEffects()
 }
 
+// A dangling symlink at the receipt path reads as "not exist" but the receipt
+// write would later follow it, so it must refuse too (gap G3).
+func TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	f := newBoundaryFixture(t, bin, "", nil)
+	dec := f.writeDecision("decision-dangling-receipt", "create_release_candidate", "testrepo")
+	f.putApproval(dec, nil, nil)
+	if err := os.MkdirAll(filepath.Join(f.state, "receipts"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(f.root, "elsewhere", "receipt-target.json")
+	if err := os.Symlink(target, filepath.Join(f.state, "receipts", dec.ID+".json")); err != nil {
+		t.Fatal(err)
+	}
+	res, exit := f.run("execute", dec.ID)
+	f.expectRefusal(res, exit, "denied", "RECEIPT_UNREADABLE")
+	f.assertNoSideEffects()
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("link target was created: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Dir(target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("link target directory was created: %v", err)
+	}
+}
+
 // Rollback verifies the decision digest exactly as approve and execute do
 // (gap G8, fixed). An edited decision is refused before any tag lookup, rollback
 // proposal, policy run or tag mutation, even when a candidate tag matching the
@@ -1101,8 +1132,9 @@ func newRollbackReadyFixture(t *testing.T, bin string) *boundaryFixture {
 }
 
 // gatherEvidence can panic on a short revision (gap G6, still open). A panic in
-// rollback must not leave a temporary proposal behind: the file is created only
-// after evidence is gathered, and removed by a deferred call as well. A fake git
+// rollback must not leave a temporary proposal behind. The deferred removal is
+// what covers panics; creating the file only after evidence is gathered is
+// extra protection. A fake git
 // reports a 3-character HEAD to force the panic; all other git calls pass through.
 func TestDeploymentBoundaryRollbackPanicLeavesNoTempProposal(t *testing.T) {
 	bin := buildFakePolicyBinary(t)
@@ -1133,31 +1165,95 @@ func TestDeploymentBoundaryRollbackPanicLeavesNoTempProposal(t *testing.T) {
 }
 
 // If the temporary proposal cannot be written, the command must fail before
-// invoking the policy rather than evaluate stale or missing contents. A
-// directory at the temp path makes the write fail deterministically.
+// invoking the policy rather than evaluate stale or missing contents, and it
+// must touch nothing it did not create. A non-regular entry (a directory with
+// content, or a symlink to a victim file) at the temp path is refused untouched.
+// A stale regular file left by an earlier kill is replaced.
 func TestDeploymentBoundaryProposalWriteFailureRefusesBeforePolicy(t *testing.T) {
 	bin := buildFakePolicyBinary(t)
-	block := func(t *testing.T, f *boundaryFixture, name string) {
-		if err := os.MkdirAll(filepath.Join(f.state, name), 0755); err != nil {
-			t.Fatal(err)
+	cases := []struct {
+		name string
+		run  func(t *testing.T) (*boundaryFixture, string, string) // fixture, temp name, command id
+	}{
+		{"execute", func(t *testing.T) (*boundaryFixture, string, string) {
+			f := newBoundaryFixture(t, bin, "", nil)
+			dec := f.writeDecision("decision-writefail", "create_release_candidate", "testrepo")
+			f.putApproval(dec, nil, nil)
+			return f, "tmp_proposal.json", dec.ID
+		}},
+		{"rollback", func(t *testing.T) (*boundaryFixture, string, string) {
+			return newRollbackReadyFixture(t, bin), "tmp_rollback_proposal.json", "decision-rb-evalerr"
+		}},
+	}
+	for _, c := range cases {
+		c := c
+		cmd := c.name
+		t.Run(cmd+"/directory is left untouched", func(t *testing.T) {
+			f, name, id := c.run(t)
+			dir := filepath.Join(f.state, name)
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			// Empty on purpose: a bare os.Remove would delete an empty directory.
+			res, exit := f.run(cmd, id)
+			f.expectRefusal(res, exit, "failed", "PROPOSAL_WRITE_FAILED")
+			f.assertNoSideEffects()
+			if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+				t.Fatalf("blocking directory was removed or replaced: %v", err)
+			}
+		})
+		t.Run(cmd+"/symlink is not followed or removed", func(t *testing.T) {
+			f, name, id := c.run(t)
+			victim := filepath.Join(f.root, "victim.txt")
+			if err := os.WriteFile(victim, []byte("precious"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(f.state, name)
+			if err := os.Symlink(victim, link); err != nil {
+				t.Fatal(err)
+			}
+			res, exit := f.run(cmd, id)
+			f.expectRefusal(res, exit, "failed", "PROPOSAL_WRITE_FAILED")
+			f.assertNoSideEffects()
+			if b, err := os.ReadFile(victim); err != nil || string(b) != "precious" {
+				t.Fatalf("symlink target was written: %q %v", b, err)
+			}
+			if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("symlink was removed: %v", err)
+			}
+		})
+		t.Run(cmd+"/stale regular file is replaced", func(t *testing.T) {
+			f, name, id := c.run(t)
+			if err := os.WriteFile(filepath.Join(f.state, name), []byte("stale from an earlier kill"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			res, exit := f.run(cmd, id)
+			f.expectRefusal(res, exit, "failed", "EVALUATION_ERROR") // reached the (failing) fake policy
+			log, _ := os.ReadFile(f.hfLog)
+			if !strings.Contains(string(log), "PROPOSAL_READABLE ") {
+				t.Fatalf("policy did not see a fresh proposal: %q", log)
+			}
+			if _, err := os.Lstat(filepath.Join(f.state, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("temp file left behind: %v", err)
+			}
+		})
+	}
+}
+
+// Every temporary-proposal cleanup must go through removeTempProposal, which
+// reports a failed removal on stderr. A bare os.Remove would discard the error
+// silently. Source guard, since a removal failure is hard to provoke from a test.
+func TestTempProposalCleanupNeverDiscardsErrors(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, line := range strings.Split(string(src), "\n") {
+		code := strings.TrimSpace(line)
+		if strings.Contains(code, "os.Remove(tmpProp") {
+			t.Errorf("main.go:%d discards a temp-file removal error: %s", i+1, code)
 		}
 	}
-	t.Run("execute", func(t *testing.T) {
-		f := newBoundaryFixture(t, bin, "", nil)
-		dec := f.writeDecision("decision-writefail", "create_release_candidate", "testrepo")
-		f.putApproval(dec, nil, nil)
-		block(t, f, "tmp_proposal.json")
-		res, exit := f.run("execute", dec.ID)
-		f.expectRefusal(res, exit, "failed", "PROPOSAL_WRITE_FAILED")
-		f.assertNoSideEffects()
-	})
-	t.Run("rollback", func(t *testing.T) {
-		f := newRollbackReadyFixture(t, bin)
-		block(t, f, "tmp_rollback_proposal.json")
-		res, exit := f.run("rollback", "decision-rb-evalerr")
-		f.expectRefusal(res, exit, "failed", "PROPOSAL_WRITE_FAILED")
-		f.assertNoSideEffects()
-	})
 }
 
 // A caller's git repository overrides must not leak into the fixtures, and the

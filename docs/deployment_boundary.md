@@ -124,7 +124,7 @@ and requires each to be one of the expected read-only calls.
 | --- | --- | --- |
 | Unknown decision refused (`DECISION_NOT_FOUND`) | `adapter/main.go:1153` | `TestDeploymentBoundaryExecuteRefusals/unknown_decision` |
 | Edited decision refused (`DECISION_MODIFIED`) | `adapter/main.go:1157-1159` | `.../modified_decision` |
-| Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); a receipt that exists but cannot be read is refused too (`RECEIPT_UNREADABLE`) | `adapter/main.go:1166-1180` | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt`; shell replay scenario in `tests/adversarial_test.sh` |
+| Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); anything at the receipt path that is not a readable regular file (unreadable file, directory, symlink live or dangling) is refused too (`RECEIPT_UNREADABLE`) | `adapter/main.go:1166-1180` | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt`, `TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink`; shell replay scenario in `tests/adversarial_test.sh` |
 | Decision for a repo absent from the trusted config refused (`UNKNOWN_REPOSITORY`) | `adapter/main.go:1179-1182` | `.../repository_not_in_trusted_configuration` |
 | No usable approval key (as for `approve`): refused (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1188-1190` (`getApprovalKey`) | `.../approval_key_not_configured`, `.../approval_key_file_empty`, `.../approval_key_file_whitespace_only` |
 | Forged or edited approval refused (`APPROVAL_INVALID`) | `adapter/main.go:1197-1206` | `.../approval_signature_forged`, `.../approval_edited_after_signing`; shell scenarios 1 and 2 in `tests/adversarial_test.sh` |
@@ -173,32 +173,55 @@ elsewhere on this page predate these fixes and may be off by a few lines.
   `DECISION_MODIFIED` (status `denied`) before the receipt check, tag lookup or
   rollback proposal. Test: `TestDeploymentBoundaryRollbackRefusesModifiedDecision`
   (edits `Evidence.Revision`, creates a tag named for the edited revision, and
-  asserts no state change, no policy run and no tag removed). The `rev[:7]`
-  slicing in G6 is now reachable only from a digest-verified decision.
+  asserts no state change, no policy run and no tag removed). The digest is an
+  unkeyed SHA-256, so anyone who can write the decision file can recompute it:
+  the check detects accidental or naive edits under the trusted-local-state
+  assumption (G2, G3), not a deliberate local attacker. It does not make the
+  `rev[:7]` slicing in G6 safe.
 
 * **G9. Denied or failed `execute` left `tmp_proposal.json` (fixed).**
   `os.Exit(1)` and `die` skip deferred functions, so the deferred removal never
   ran. `execute`, `rollback` and `dogfood` now remove their temporary proposal
   (`tmp_proposal.json`, `tmp_rollback_proposal.json`,
   `tmp_dogfood_proposal.json`) immediately after the policy returns, before any
-  exit path, and also keep a deferred removal that covers panics. `rollback`
-  gathers evidence before creating its file, because `gatherEvidence` can panic
-  (G6). `plan` keeps its deferred removal; its exit paths are outside the
+  exit path, and also keep a deferred removal, which is what covers panics.
+  `rollback` additionally gathers evidence before creating its file (extra
+  protection, since `gatherEvidence` can panic, G6). `plan` uses the same
+  warning-reporting removal as a deferred call; its exit paths are outside the
   file's lifetime. What is guaranteed: the file is removed on every normal
   return and `die`/`os.Exit` path after the policy runs, and on a panic after it
   is created. If the removal itself fails (other than "not found") a warning is
   written to stderr and the command result is unchanged. Not guaranteed: a
-  SIGKILL or power loss between creation and removal leaves the file, which the
-  next run of the same command overwrites. If the temporary file cannot be
-  written, the command fails with `PROPOSAL_WRITE_FAILED` (status `failed`)
-  before the policy runs. Tests: the `execute without approval is not ALLOW`
+  SIGKILL, SIGINT, SIGTERM (there is no signal handler) or power loss between
+  creation and removal leaves the file. A stale regular file is replaced by the
+  next run of the same command, so it never blocks later commands. If the
+  temporary file cannot be written, the command fails with
+  `PROPOSAL_WRITE_FAILED` (status `failed`) before the policy runs. The write
+  creates the file exclusively (`O_EXCL`, so a symlink is never followed) and
+  removes only a file it created. If something other than a regular file is
+  already at the path (a directory, a symlink), the command refuses and leaves
+  it untouched. Tests: the `execute without approval is not ALLOW`
   subtest of `TestDeploymentBoundaryRealPolicyGates` (asserts the file is
   absent), `TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal` (execute
   and rollback; the fake policy records that the proposal was present and
   non-empty when it ran, and state is unchanged),
   `TestDeploymentBoundaryRollbackPanicLeavesNoTempProposal` and
-  `TestDeploymentBoundaryProposalWriteFailureRefusesBeforePolicy`. `dogfood`
+  `TestDeploymentBoundaryProposalWriteFailureRefusesBeforePolicy` (directory and
+  symlink left untouched, stale file replaced) and
+  `TestTempProposalCleanupNeverDiscardsErrors` (source guard). `dogfood`
   shares the code pattern but has no test of its own.
+
+* **G3 (part). Unreadable receipt bypassed replay protection (fixed).** The
+  guard was `if recData, err := os.ReadFile(receiptFile); err == nil`, so a
+  receipt that existed but could not be read (for example a directory at that
+  path) skipped the check, and a dangling symlink there looked absent so the
+  later receipt write would follow it. `execute` now uses `Lstat` and refuses
+  with `RECEIPT_UNREADABLE` (status `denied`) when anything exists at the
+  receipt path that is not a readable regular file, before the policy runs.
+  Tests: `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt` and
+  `TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink`. Deleting a
+  receipt still permits re-execution, which remains the host-trust assumption
+  under G3 below.
 
 ## Gaps
 
@@ -234,7 +257,7 @@ These are documented observations that remain open.
   `gatherRemoteEvidence` (`adapter/main.go:396`, reachable when the repo has a
   GitHub `origin`), in `gatherEvidence` (`adapter/main.go:476`) and in `rollback`
   (`adapter/main.go:1432`, from the decision's `Evidence.Revision`, now
-  digest-verified; see G8). `gitCommand` returns combined stdout and stderr and
+  checked by the unkeyed digest; see G8). `gitCommand` returns combined stdout and stderr and
   `gatherEvidence` ignores the error (`adapter/main.go:342-346`), so a repository
   without a usable HEAD normally yields a long git diagnostic, not a short
   revision. A panic requires the captured output to be shorter than 7
