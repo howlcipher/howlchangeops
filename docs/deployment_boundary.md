@@ -54,6 +54,17 @@ Refusal tests snapshot the sha256 of every decision, approval and receipt plus
 the tag list before the command and require them byte-identical afterwards.
 Fixtures skip on Windows (POSIX `sh` fake scripts).
 
+Build isolation: the boundary tests build the CLI (and the real policy, via
+`howlframe build`) with `boundaryBuildEnv`: all `GIT_*` variables removed,
+`GOFLAGS=-buildvcs=false` (any inherited `GOFLAGS` is dropped), `GOPROXY=off`.
+`GOCACHE` and `GOMODCACHE` deliberately keep pointing at the caller's real
+caches (taken from `go env`), because a cold cache would be too heavy for the
+host, so builds read and write the shared Go build cache. The shared
+`buildChangeOpsBinary` helper used by other tests is unchanged.
+Refusal tests record each tag as `refname objectname`, so a tag replaced under
+the same name is detected, and the stale-remote test logs every fake `gh` argv
+and requires each to be one of the expected read-only calls.
+
 ### Startup and model gates
 
 | Documented claim | Code | Test |
@@ -167,20 +178,30 @@ These are documented observations. None was changed as part of this task.
   were not changed.
 * **G6. Short-revision slicing.** `rev[:7]` is applied without a length guard in
   `gatherRemoteEvidence` (`adapter/main.go:396`, reachable when the repo has a
-  GitHub `origin` and no usable HEAD), in `gatherEvidence` (`adapter/main.go:476`,
-  repo without a usable HEAD) and in `rollback` (`adapter/main.go:1432`, from the
-  unverified decision's `Evidence.Revision`; see G8). These would panic rather
-  than refuse. The execute path (`adapter/main.go:1246`) slices the live
-  `rev-parse` result, not the decision, so it is not driven by an edited
-  decision. Not exercised by a test; recorded only.
+  GitHub `origin`), in `gatherEvidence` (`adapter/main.go:476`) and in `rollback`
+  (`adapter/main.go:1432`, from the unverified decision's `Evidence.Revision`;
+  see G8). `gitCommand` returns combined stdout and stderr and
+  `gatherEvidence` ignores the error (`adapter/main.go:342-346`), so a repository
+  without a usable HEAD normally yields a long git diagnostic, not a short
+  revision. A panic requires the captured output to be shorter than 7
+  characters, for example a hand-edited decision with a short
+  `Evidence.Revision` at `:1432`. The execute path (`adapter/main.go:1246`)
+  slices the live `rev-parse` result, not the decision. Not exercised by a test;
+  recorded only.
 * **G7. Release archives are linux/amd64 only.** Windows and macOS builds are
   intentionally not published (`.github/workflows/release.yml:67-72`), so there
   is no supported deployment prerequisite set for them.
 * **G8. Rollback does not verify the decision digest.** `rollback` parses the
   decision (`adapter/main.go:1406-1409`) but, unlike `approve` (`:1081`) and
-  `execute` (`:1157`), never compares `dec.Digest`. An edited decision, including
-  `Evidence.Revision`, therefore chooses the tag that rollback targets (the
-  subsequent policy evaluation and approval still apply). Pinned by
-  `TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest`. Suggested follow-up
-  fix, together with G1: add the digest check to rollback and reject empty or
-  short revisions before slicing.
+  `execute` (`:1157`), never compares `dec.Digest`. Two distinct operations
+  follow. (a) The edited `Evidence.Revision` selects the tag checked when the
+  rollback proposal is created (`adapter/main.go:1432-1436`). (b) The actual
+  deletion, if the rollback is later approved and executed, uses the live
+  `rtEv.CurrentRevision` (`adapter/main.go:1312-1319`), not the decision's
+  revision. The policy evaluation and approval still apply to the proposal.
+  Pinned by `TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest`, which edits
+  `Evidence.Revision` (covered by `computeDecisionDigest`, `adapter/main.go:337-339`)
+  and asserts the recomputed digest differs from the stored one; a mutation that
+  adds a digest check to rollback makes it fail. Suggested follow-up fix, together
+  with G1: add the digest check to rollback and reject empty or short revisions
+  before slicing.

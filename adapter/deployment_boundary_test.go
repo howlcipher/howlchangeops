@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -30,20 +31,21 @@ import (
 )
 
 type boundaryFixture struct {
-	t      *testing.T
-	bin    string
-	hfBin  string // HOWLFRAME_BIN for this fixture
-	hfLog  string // file the fake HowlFrame appends to on `run`
-	root   string
-	work   string
-	home   string
-	state  string
-	repo   string
-	cfg    string
-	key    string
-	hasKey bool
-	before map[string]string // snapshot taken immediately before the last command
-	extra  []string          // additional environment (for example a fake gh on PATH)
+	t            *testing.T
+	bin          string
+	hfBin        string // HOWLFRAME_BIN for this fixture
+	hfLog        string // file the fake HowlFrame appends to on `run`
+	root         string
+	work         string
+	home         string
+	state        string
+	repo         string
+	cfg          string
+	key          string
+	hasKey       bool
+	unrelatedTag string            // object id of the unrelated tag in rollback fixtures
+	before       map[string]string // snapshot taken immediately before the last command
+	extra        []string          // additional environment (for example a fake gh on PATH)
 }
 
 // cleanEnv returns the process environment without any GIT_* variable (repo
@@ -262,7 +264,7 @@ func (f *boundaryFixture) snap() map[string]string {
 			m[d+"/"+e.Name()] = sum
 		}
 	}
-	m["git tags"] = gitIn(f.t, f.repo, "tag", "-l")
+	m["git tags"] = gitIn(f.t, f.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags")
 	return m
 }
 
@@ -364,13 +366,53 @@ func (f *boundaryFixture) putApproval(dec Decision, pre func(a *Approval, now ti
 	}
 }
 
+// boundaryBuildEnv is the build environment for the boundary tests: no GIT_*
+// variables (so the caller's repository state cannot reach the build), VCS
+// stamping off, no module downloads, and no inherited GOFLAGS. GOCACHE and
+// GOMODCACHE deliberately keep pointing at the caller's real caches, because a
+// cold cache would be too heavy for the host; the build therefore reads and
+// writes the shared Go build cache but nothing else outside the test directory.
+func boundaryBuildEnv(t *testing.T) []string {
+	t.Helper()
+	goEnv := func(name string) string {
+		out, err := exec.Command("go", "env", name).Output()
+		if err != nil {
+			t.Fatalf("go env %s: %v", name, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	var env []string
+	for _, kv := range os.Environ() {
+		name := strings.SplitN(kv, "=", 2)[0]
+		if strings.HasPrefix(name, "GIT_") || name == "GOFLAGS" || name == "GOCACHE" || name == "GOMODCACHE" || name == "GOPROXY" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "GOFLAGS=-buildvcs=false", "GOPROXY=off", "GOCACHE="+goEnv("GOCACHE"), "GOMODCACHE="+goEnv("GOMODCACHE"))
+}
+
+// buildBoundaryBinary builds the CLI for the boundary tests with
+// boundaryBuildEnv. The shared buildChangeOpsBinary helper is unchanged.
+func buildBoundaryBinary(t *testing.T) string {
+	t.Helper()
+	binPath := filepath.Join(t.TempDir(), "howlchangeops")
+	cmd := exec.Command("go", "build", "-o", binPath, ".")
+	cmd.Dir = "."
+	cmd.Env = boundaryBuildEnv(t)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build howlchangeops: %v\n%s", err, out)
+	}
+	return binPath
+}
+
 // buildFakePolicyBinary builds the CLI and installs a placeholder policy
 // artifact where the CLI resolves it (beside the executable). With a fake
 // HowlFrame, any attempt to evaluate the policy then reaches the fake and is
 // recorded, so an empty invocation log proves the policy was never attempted.
 func buildFakePolicyBinary(t *testing.T) string {
 	t.Helper()
-	bin := buildChangeOpsBinary(t)
+	bin := buildBoundaryBinary(t)
 	if err := os.WriteFile(filepath.Join(filepath.Dir(bin), "howlchangeops.hfbc"), []byte("placeholder policy artifact\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -572,12 +614,13 @@ func TestDeploymentBoundaryRollbackRefusals(t *testing.T) {
 	newFixture := func(t *testing.T) *boundaryFixture {
 		f := newBoundaryFixture(t, bin, "", nil)
 		gitIn(t, f.repo, "tag", "-a", "unrelated/keep", "-m", "unrelated")
+		f.unrelatedTag = gitIn(t, f.repo, "rev-parse", "refs/tags/unrelated/keep")
 		return f
 	}
 	keep := func(t *testing.T, f *boundaryFixture) {
 		t.Helper()
-		if got := gitIn(t, f.repo, "tag", "-l", "unrelated/keep"); got != "unrelated/keep" {
-			t.Fatalf("unrelated tag was removed: %q", got)
+		if got := gitIn(t, f.repo, "rev-parse", "refs/tags/unrelated/keep"); got != f.unrelatedTag {
+			t.Fatalf("unrelated tag was removed or re-pointed: %q, want %q", got, f.unrelatedTag)
 		}
 	}
 	t.Run("unknown decision", func(t *testing.T) {
@@ -631,7 +674,7 @@ func TestDeploymentBoundaryRollbackRefusals(t *testing.T) {
 // authority sign is a provisioning utility, but its refusals are documented
 // ("--yes is caller confirmation, never authentication").
 func TestDeploymentBoundaryAuthoritySignRefusals(t *testing.T) {
-	bin := buildChangeOpsBinary(t)
+	bin := buildBoundaryBinary(t)
 	dir := t.TempDir()
 	params, err := authority.CanonicalParameters([]byte(`{"action":"synthetic_action"}`))
 	if err != nil {
@@ -702,8 +745,9 @@ func realHowlFrame(t *testing.T) string {
 // the supported installation layout.
 func buildPolicyBinary(t *testing.T, hf string) string {
 	t.Helper()
-	bin := buildChangeOpsBinary(t)
+	bin := buildBoundaryBinary(t)
 	cmd := exec.Command(hf, "build", filepath.Join("..", "src", "howlchangeops.howl"), "-o", filepath.Join(filepath.Dir(bin), "howlchangeops.hfbc"))
+	cmd.Env = boundaryBuildEnv(t)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("howlframe build: %v: %s", err, out)
 	}
@@ -835,7 +879,8 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 		if err := os.MkdirAll(ghDir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		gh := "#!/bin/sh\ncase \"$*\" in\n*/status*) echo success;;\n*commits/*) cat '" + headFile + "';;\n*) exit 1;;\nesac\n"
+		ghLog := filepath.Join(f.home, "gh.log")
+		gh := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + ghLog + "'\ncase \"$*\" in\n*/status*) echo success;;\n*commits/*) cat '" + headFile + "';;\n*) exit 1;;\nesac\n"
 		if err := os.WriteFile(filepath.Join(ghDir, "gh"), []byte(gh), 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -858,6 +903,18 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 		res, exit := f.run("execute", id)
 		f.expectRefusal(res, exit, "denied", "STALE_REMOTE_EVIDENCE")
 		f.assertNoSideEffects()
+		// Every gh invocation, across validate, evaluate, approve and execute,
+		// must be one of the expected read-only calls; nothing mutating ran.
+		logged, err := os.ReadFile(ghLog)
+		if err != nil || len(logged) == 0 {
+			t.Fatalf("fake gh was never invoked: %v", err)
+		}
+		readOnly := regexp.MustCompile(`^(api repos/example/testrepo/commits/main( --jq \.sha)?|api repos/example/testrepo/commits/main/status --jq \.state|release view (howlchangeops|changeops)/rc-[0-9a-f]{7})$`)
+		for _, line := range strings.Split(strings.TrimSpace(string(logged)), "\n") {
+			if !readOnly.MatchString(line) {
+				t.Fatalf("unexpected gh invocation (not an expected read-only call): %q", line)
+			}
+		}
 	})
 }
 
@@ -893,8 +950,12 @@ func TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest(t *testing.T) {
 	bin := buildFakePolicyBinary(t)
 	f := newBoundaryFixture(t, bin, "", nil)
 	dec := f.writeDecision("decision-rollback-edited", "create_release_candidate", "testrepo")
-	dec.Reason = "edited after digest" // digest now stale
-	f.putDecision(dec)
+	stored := dec.Digest
+	dec.Evidence.Revision = strings.Repeat("c", 40) // covered by the digest; valid length
+	if computeDecisionDigest(dec) == stored {
+		t.Fatal("fixture error: edit does not change the decision digest")
+	}
+	f.putDecision(dec) // stored digest is now stale
 	dir := filepath.Join(f.state, "receipts")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
@@ -912,7 +973,7 @@ func TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest(t *testing.T) {
 // A caller's git repository overrides must not leak into the fixtures, and the
 // caller's repository must not be touched.
 func TestDeploymentBoundaryFixtureIgnoresInheritedGitEnvironment(t *testing.T) {
-	bin := buildChangeOpsBinary(t)
+	bin := buildBoundaryBinary(t)
 	decoy := filepath.Join(t.TempDir(), "decoy")
 	if err := os.MkdirAll(decoy, 0755); err != nil {
 		t.Fatal(err)
