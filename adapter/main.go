@@ -309,6 +309,12 @@ func getApprovalKey() []byte {
 	if err != nil {
 		return nil
 	}
+	// An empty or whitespace-only file is a valid HMAC key but proves nothing:
+	// anyone can mint approvals with it. Treat it as no key (gap G1). No minimum
+	// length is enforced; none is specified by the docs.
+	if len(strings.TrimSpace(string(key))) == 0 {
+		return nil
+	}
 	return key
 }
 
@@ -1084,7 +1090,7 @@ func main() {
 
 		key := getApprovalKey()
 		if key == nil {
-			die("blocked", "APPROVAL_KEY_MISSING", "%s", "DENIED: HOWLCHANGEOPS_APPROVAL_KEY_FILE / CHANGEOPS_APPROVAL_KEY_FILE not set or invalid")
+			die("blocked", "APPROVAL_KEY_MISSING", "%s", "DENIED: HOWLCHANGEOPS_APPROVAL_KEY_FILE / CHANGEOPS_APPROVAL_KEY_FILE not set, unreadable or empty")
 		}
 
 		// Legacy cooperative confirmation records a caller assertion only.
@@ -1186,7 +1192,7 @@ func main() {
 
 		key := getApprovalKey()
 		if key == nil {
-			die("blocked", "APPROVAL_KEY_MISSING", "%s", "DENIED: HOWLCHANGEOPS_APPROVAL_KEY_FILE / CHANGEOPS_APPROVAL_KEY_FILE not set")
+			die("blocked", "APPROVAL_KEY_MISSING", "%s", "DENIED: HOWLCHANGEOPS_APPROVAL_KEY_FILE / CHANGEOPS_APPROVAL_KEY_FILE not set, unreadable or empty")
 		}
 
 		// Check for valid approval

@@ -23,7 +23,7 @@ Task record: `verify_deployment_boundary`.
 | GitHub (optional) | `gh` on `PATH` only when a repo has a `github.com` `origin`; remote evidence is skipped otherwise | `adapter/main.go:368-390` |
 | Configuration | A set `HOWLCHANGEOPS_CONFIG` (or `CHANGEOPS_CONFIG`) is used alone and disables every fallback (`adapter/interop.go:122-127`); otherwise the first readable of `$XDG_CONFIG_HOME/howlchangeops/howlchangeops-config.json` (default `~/.config/howlchangeops/`), then `config/howlchangeops-config.json`, then `config/changeops-config.json` in the working directory. No configuration means `CONFIG_UNAVAILABLE` | `adapter/interop.go:121-137`, `adapter/main.go:784`, `TestConfigCandidatesPreferExplicitThenXDG`, `TestJSONEnvelopesWithoutConfiguration` |
 | Per-repo configuration | `path`, `allowed_branches`, `allowed_actions`, `validation_profile` (`go` or `python-stdlib`; anything else is refused) | `adapter/main.go:97-107`, `adapter/main.go:533`, `TestUnsupportedProfilePublicCommands` |
-| Credentials: approval key | A readable file named by `HOWLCHANGEOPS_APPROVAL_KEY_FILE` (or `CHANGEOPS_APPROVAL_KEY_FILE`), outside the repository. Without it `approve` and `execute` are refused | `adapter/main.go:300-313`, `adapter/main.go:1086`, `adapter/main.go:1188`, `TestDeploymentBoundaryApproveRefusals`, `TestDeploymentBoundaryExecuteRefusals` |
+| Credentials: approval key | A readable, non-blank file named by `HOWLCHANGEOPS_APPROVAL_KEY_FILE` (or `CHANGEOPS_APPROVAL_KEY_FILE`), outside the repository. Without it, or with an empty or whitespace-only file, `approve` and `execute` are refused | `adapter/main.go:300-313`, `adapter/main.go:1086`, `adapter/main.go:1188`, `TestDeploymentBoundaryApproveRefusals`, `TestDeploymentBoundaryExecuteRefusals` |
 | Credentials: GitHub | Whatever `gh` is already authenticated with; HowlChangeOps stores none | `adapter/main.go:361-366` |
 | State directory | `HOWLCHANGEOPS_BASE` (or `CHANGEOPS_BASE`), else an existing `.howlchangeops`, else an existing legacy `.changeops`, in the working directory (`adapter/main.go:229-236`). On a fresh install the default `.howlchangeops` is created by `initDirs` (`adapter/main.go:221`, `:243-246`). Holds decisions, approvals, receipts and history | `adapter/main.go:228-247` |
 | Host trust | The binary, policy, configuration, key file and state directory must not be writable by the proposer. This is an assumption, not an enforced check | `docs/threat_model.md`, [Gaps](#gaps) G2, G3 |
@@ -114,7 +114,7 @@ and requires each to be one of the expected read-only calls.
 | --- | --- | --- |
 | Unknown decision refused (`DECISION_NOT_FOUND`) | `adapter/main.go:1077` | `TestDeploymentBoundaryApproveRefusals/unknown_decision` |
 | Edited decision refused (`DECISION_MODIFIED`) | `adapter/main.go:1081-1083` | `.../modified_decision` |
-| No approval key: refused, nothing written (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1086-1088` | `.../approval_key_not_configured`, `.../approval_key_file_unreadable` |
+| No usable approval key (unset, unreadable, empty or whitespace-only): refused, nothing written (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1086-1088` (`getApprovalKey`) | `.../approval_key_not_configured`, `.../approval_key_file_unreadable`, `.../approval_key_file_empty`, `.../approval_key_file_whitespace_only` |
 | No terminal and no `--owner-confirmed`: refused (`OWNER_CONFIRMATION_REQUIRED`) | `adapter/main.go:1095-1098` | `.../no_terminal_and_no_owner-confirmed_flag` |
 | Approval records the confirmation kind and the guarantee `cooperative_confirmation_only`, both HMAC-signed | `adapter/main.go:1105-1123` | `TestConfirmationIsSigned`, `TestAuthorizationGuaranteeIsSigned` (`adapter/approval_owner_test.go`) |
 
@@ -126,7 +126,7 @@ and requires each to be one of the expected read-only calls.
 | Edited decision refused (`DECISION_MODIFIED`) | `adapter/main.go:1157-1159` | `.../modified_decision` |
 | Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); an unreadable receipt bypasses it (gap G3) | `adapter/main.go:1166-1177` | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck` (pins the bypass); shell replay scenario in `tests/adversarial_test.sh` |
 | Decision for a repo absent from the trusted config refused (`UNKNOWN_REPOSITORY`) | `adapter/main.go:1179-1182` | `.../repository_not_in_trusted_configuration` |
-| No approval key: refused (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1188-1190` | `.../approval_key_not_configured` |
+| No usable approval key (as for `approve`): refused (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1188-1190` (`getApprovalKey`) | `.../approval_key_not_configured`, `.../approval_key_file_empty`, `.../approval_key_file_whitespace_only` |
 | Forged or edited approval refused (`APPROVAL_INVALID`) | `adapter/main.go:1197-1206` | `.../approval_signature_forged`, `.../approval_edited_after_signing`; shell scenarios 1 and 2 in `tests/adversarial_test.sh` |
 | Approval bound to a different decision digest refused (`APPROVAL_INVALID`) | `adapter/main.go:1197` | `.../validly_signed_approval_bound_to_a_different_decision_digest` |
 | Expired approval refused (`APPROVAL_EXPIRED`) | `adapter/main.go:1199-1203` | `.../approval_expired` |
@@ -153,17 +153,25 @@ and requires each to be one of the expected read-only calls.
 | Forged, expired, replayed, tampered, unavailable-authority approvals refused by the ledger/executor | `internal/authority/executor.go`, `internal/authority/ledger.go`, `internal/approval/verify.go` | `internal/authority/*_test.go`, `internal/approval/verify_test.go`, `TestModelBCriterion1` to `9` |
 | Ledger refuses unsafe paths, missing/corrupt storage, no-cgo, Windows | `internal/authority/ledger.go`, `internal/authority/paths_*.go`, `internal/authority/sqlite_nocgo.go` | `internal/authority/storage_test.go`, `TestWithoutCGORefusesAuthorityStorage` |
 
+## Closed gaps
+
+Fixed under task record `close_approval_and_rollback_gaps`. Line numbers
+elsewhere on this page predate these fixes and may be off by a few lines.
+
+* **G1. Empty approval key accepted (fixed).** `getApprovalKey` now treats an
+  empty or whitespace-only key file as no key, so `approve` and `execute` refuse
+  with `APPROVAL_KEY_MISSING` (the code already used when the key is missing or
+  unreadable) and write nothing. No minimum length is enforced, because neither
+  the code nor the docs specify one. Tests:
+  `TestDeploymentBoundaryApproveRefusals/approval_key_file_empty` and
+  `.../approval_key_file_whitespace_only`, and the same two names under
+  `TestDeploymentBoundaryExecuteRefusals`. The key is read only by `approve`
+  and `execute`; `authority sign` does not use this loader.
+
 ## Gaps
 
-These are documented observations. None was changed as part of this task.
+These are documented observations that remain open.
 
-* **G1. Empty approval key accepted.** `getApprovalKey` returns the file
-  contents with no length check (`adapter/main.go:300-313`), and the callers
-  only test for `nil` (`adapter/main.go:1086`, `:1188`). An empty key file is
-  therefore a valid HMAC key. Observed with a fixture: `approve
-  --owner-confirmed` exits 0 with an empty key file. No test pins this; no
-  refusal exists. The README says the key must point to "a secure key" but the
-  code does not enforce length, permissions, or location outside the repository.
 * **G2. No protected deployment.** Independent owner authentication, credential
   custody, a protected executor and durable replay protection are not deployed
   (`README.md`, "Model B deployment status"; `docs/security/protected-authority.md`).

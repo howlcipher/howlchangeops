@@ -479,6 +479,19 @@ func TestDeploymentBoundaryApproveRefusals(t *testing.T) {
 		f.expectRefusal(res, exit, "blocked", "APPROVAL_KEY_MISSING")
 		f.assertNoSideEffects()
 	})
+	for name, content := range map[string]string{"empty": "", "whitespace only": " \n\t\r\n"} {
+		content := content
+		t.Run("approval key file "+name, func(t *testing.T) {
+			f := newBoundaryFixture(t, bin, "", nil)
+			if err := os.WriteFile(f.key, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			dec := f.writeDecision("decision-blankkey", "create_release_candidate", "testrepo")
+			res, exit := f.run("approve", dec.ID, "--owner-confirmed")
+			f.expectRefusal(res, exit, "blocked", "APPROVAL_KEY_MISSING")
+			f.assertNoSideEffects()
+		})
+	}
 	t.Run("no terminal and no owner-confirmed flag", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-noterm", "create_release_candidate", "testrepo")
@@ -541,6 +554,20 @@ func TestDeploymentBoundaryExecuteRefusals(t *testing.T) {
 		f.expectRefusal(res, exit, "blocked", "APPROVAL_KEY_MISSING")
 		f.assertNoSideEffects()
 	})
+	for name, content := range map[string]string{"empty": "", "whitespace only": " \n\t\r\n"} {
+		content := content
+		t.Run("approval key file "+name, func(t *testing.T) {
+			f := newBoundaryFixture(t, bin, "", nil)
+			dec := f.writeDecision("decision-blankkey", "create_release_candidate", "testrepo")
+			f.putApproval(dec, nil, nil) // validly signed while the key was real
+			if err := os.WriteFile(f.key, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			res, exit := f.run("execute", dec.ID)
+			f.expectRefusal(res, exit, "blocked", "APPROVAL_KEY_MISSING")
+			f.assertNoSideEffects()
+		})
+	}
 	t.Run("approval signature forged", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-forged", "create_release_candidate", "testrepo")
