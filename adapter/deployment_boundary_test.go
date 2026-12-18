@@ -384,18 +384,20 @@ func boundaryBuildEnv(t *testing.T) []string {
 	for _, kv := range os.Environ() {
 		name := strings.SplitN(kv, "=", 2)[0]
 		if strings.HasPrefix(name, "GIT_") || name == "GOFLAGS" || name == "GOCACHE" || name == "GOMODCACHE" || name == "GOPROXY" ||
-			name == "HOME" || name == "XDG_CONFIG_HOME" || name == "GOENV" || name == "GOTELEMETRY" {
+			name == "HOME" || name == "XDG_CONFIG_HOME" || name == "GOENV" {
 			continue
 		}
 		env = append(env, kv)
 	}
 	// Resolve the shared cache paths with the real HOME first, then give the build
-	// a throwaway HOME and config dir with Go's env file and telemetry disabled, so
-	// it reads no personal Go configuration and writes nothing else outside.
+	// a throwaway HOME and config dir with Go's env file disabled, so it reads no
+	// personal Go configuration. The `go env` lookups themselves run with the real
+	// HOME and may update Go's local telemetry counters there (GOTELEMETRY cannot
+	// be overridden from the environment).
 	gocache, gomodcache := goEnvValue(t, "GOCACHE"), goEnvValue(t, "GOMODCACHE")
 	home := t.TempDir()
 	return append(env, "GOFLAGS=-buildvcs=false", "GOPROXY=off", "GOCACHE="+gocache, "GOMODCACHE="+gomodcache,
-		"HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, ".config"), "GOENV=off", "GOTELEMETRY=off")
+		"HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, ".config"), "GOENV=off")
 }
 
 // goEnvValue asks go (run with GIT_* and GOFLAGS removed) for a path setting.
@@ -404,12 +406,11 @@ func goEnvValue(t *testing.T, name string) string {
 	cmd := exec.Command("go", "env", name)
 	for _, kv := range os.Environ() {
 		n := strings.SplitN(kv, "=", 2)[0]
-		if strings.HasPrefix(n, "GIT_") || n == "GOFLAGS" || n == "GOTELEMETRY" {
+		if strings.HasPrefix(n, "GIT_") || n == "GOFLAGS" {
 			continue
 		}
 		cmd.Env = append(cmd.Env, kv)
 	}
-	cmd.Env = append(cmd.Env, "GOTELEMETRY=off")
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("go env %s: %v", name, err)

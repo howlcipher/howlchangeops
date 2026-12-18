@@ -57,14 +57,20 @@ Fixtures skip on Windows (POSIX `sh` fake scripts).
 Isolation, stated exactly: fixture state, git repositories, `HOME`,
 `XDG_CONFIG_HOME`, configuration, keys and fake scripts all live under
 `t.TempDir()` (git subprocesses also get empty temporary `HOME` and
-`XDG_CONFIG_HOME`, so a global git ignore or config cannot apply). The only
-writes outside it are to the shared Go build cache and module cache, which is
-deliberate. The boundary tests build the CLI (and the real policy, via
-`howlframe build`) and run each fixture's `validate` with `boundaryBuildEnv`:
-all `GIT_*` variables removed, `GOFLAGS=-buildvcs=false` for builds (any
-inherited `GOFLAGS` is dropped), `GOPROXY=off`, and `GOCACHE` / `GOMODCACHE`
-pointing at the caller's real caches (read with `go env`, itself run with `GIT_*`
-and `GOFLAGS` removed), because a cold cache would be too heavy for the host.
+`XDG_CONFIG_HOME`, so a global git ignore or config cannot apply). Writes
+outside it are deliberate and limited to Go's own files: the shared Go build
+cache and module cache, and Go's local telemetry counters under the real user
+config directory, which the `go env` cache lookups may update (`GOTELEMETRY`
+cannot be overridden from the environment). The boundary tests build the CLI
+(and the real policy, via `howlframe build`) with `boundaryBuildEnv`: all `GIT_*`
+variables removed, `GOFLAGS=-buildvcs=false` (any inherited `GOFLAGS` is
+dropped), `GOPROXY=off`, a throwaway `HOME` and `XDG_CONFIG_HOME` with
+`GOENV=off`, and `GOCACHE` / `GOMODCACHE` pointing at the caller's real caches
+(read with `go env` under the real `HOME`, with `GIT_*` and `GOFLAGS` removed),
+because a cold cache would be too heavy for the host. Each fixture's `validate`
+runs with the fixture's own environment (`boundaryFixture.env`): the fixture
+`HOME` and config, the shared caches, `GOPROXY=off`, `GOTOOLCHAIN=local` and an
+empty `GOFLAGS`.
 The shared `buildChangeOpsBinary` helper used by other tests is unchanged.
 Refusal tests record each tag as `refname objectname`, so a tag replaced under
 the same name is detected, and the stale-remote test logs every fake `gh` argv
