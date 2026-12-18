@@ -16,7 +16,7 @@ Task record: `verify_deployment_boundary`.
 | Go toolchain (source builds) | Go 1.21 or newer; CI builds with 1.21 | `go.mod:3`, `.github/workflows/ci.yml:23` |
 | C toolchain (protected authority storage) | `CGO_ENABLED=1` with a C compiler. Without cgo, authority storage refuses at runtime | `internal/authority/sqlite_nocgo.go`, `TestWithoutCGORefusesAuthorityStorage`, `.github/workflows/release.yml:101` |
 | Platform | linux/amd64 is the only verified release platform. Authority storage refuses on Windows. `python-stdlib` validation refuses on Windows | `.github/workflows/release.yml:67-72`, `internal/authority/paths_windows.go`, `adapter/main.go:535` |
-| HowlFrame | HowlFrame 0.1.x whose `--version` reports `HFBC format: 1`, on `PATH` or named by `HOWLFRAME_BIN`. Other versions or formats are refused | `adapter/main.go:31-70`, `adapter/main.go:801-808`, `TestHowlFrameCompatibility_*` (`adapter/main_test.go`, `adapter/interop_test.go:70-83`) |
+| HowlFrame | HowlFrame 0.1.x, on `PATH` or named by `HOWLFRAME_BIN`. Another version is refused, and so is a `--version` that reports an `HFBC format:` other than `1`; output with no format line is accepted | `adapter/main.go:31-70`, `adapter/main.go:801-808`, `TestHowlFrameCompatibility_*` (`adapter/main_test.go`, `adapter/interop_test.go:70-83`) |
 | Compiled policy | `howlchangeops.hfbc` (or legacy `changeops.hfbc`) must sit beside the resolved executable. A policy in the working directory is never used; a missing policy fails evaluation | `adapter/main.go:610-630`, `TestPolicyBesideResolvedExecutablePublicCommand` (`adapter/validation_policy_test.go:71`) |
 | Git | `git` on `PATH`; validated repositories need a committed HEAD and a clean working tree | `adapter/main.go:538-545`, `TestValidationPublicMissingRepositoryFailsActionably` |
 | Python profile only | `python3` and `git` on `PATH`; trusted repository tests; no sandbox | `adapter/python_validation.go:96`, `TestPython*` |
@@ -40,7 +40,7 @@ verdict exits 1 (`adapter/main.go:1220-1236`). Tests named `TestDeploymentBounda
 under `t.TempDir()` only (temporary git repository, config, state, home and key;
 fake `HowlFrame` or fake `gh` scripts; no network, no real credentials). Tests
 that use the real policy build it from `src/howlchangeops.howl` into the test
-directory and need `howlframe` on `PATH` or in `~/.local/bin`.
+directory and need `howlframe` named by `HOWLFRAME_BIN`, on `PATH`, or in `~/.local/bin`.
 
 Fixture isolation: every git and CLI subprocess runs with all inherited `GIT_*`
 variables removed, git config pinned to `/dev/null`, and
@@ -179,7 +179,9 @@ These are documented observations. None was changed as part of this task.
   `tests/adversarial_test.sh` and `tests/authority_bypass_test.sh` run only in CI,
   write `config/howlchangeops-config.json` and build artifacts into the checkout,
   and (integration) use `/tmp/mock_remote_head`. The `TestDeploymentBoundary*`
-  tests above cover the same refusals without those side effects; the scripts
+  tests above cover most of the same refusals without those side effects. They do
+  not reproduce the integration script's "policy file removed before executing an
+  approved decision" scenario (`tests/integration_test.sh:159-174`). The scripts
   were not changed.
 * **G6. Short-revision slicing.** `rev[:7]` is applied without a length guard in
   `gatherRemoteEvidence` (`adapter/main.go:396`, reachable when the repo has a
