@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Behavior change (G8): `rollback` now verifies the decision digest like `approve` and `execute` and refuses an edited decision with `DECISION_MODIFIED`. Previously a hand-edited decision could steer which candidate tag rollback examined.
 * Behavior change (G1): `approve` and `execute` now refuse with `APPROVAL_KEY_MISSING` when the approval key file is empty or whitespace-only. Previously an empty file was accepted as an HMAC key, so anyone could mint valid approvals. Anyone using a blank key file must provision a real key.
 * Add `docs/deployment_boundary.md` (deployment prerequisites, refusal paths mapped to code and tests, recorded gaps) and `TestDeploymentBoundary*` regression tests that drive the built CLI against isolated fixtures: approve/execute/rollback/evaluate refusals, real-policy branch, action, self-approval and stale local/remote evidence gates, and `authority sign` confirmation refusals. No behavior change. Fixtures clear inherited `GIT_*` variables, install a placeholder policy so fake-runtime logs are meaningful, snapshot state byte-for-byte, and build with a cleaned environment, detect re-pointed tags, require fake `gh` calls to be read-only, and pin newly recorded gaps (unreadable-receipt replay bypass, rollback without digest verification).
 * Register canonical HowlProject placement and verify it in CI.

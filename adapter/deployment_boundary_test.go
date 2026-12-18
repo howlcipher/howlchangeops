@@ -1017,11 +1017,11 @@ func TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck(t *testing.T)
 	}
 }
 
-// Gap G8 (docs/deployment_boundary.md), flip when fixed: rollback does not
-// verify the decision digest, so an edited decision is accepted and its
-// Evidence.Revision selects the tag checked. This PINS THE CURRENT BEHAVIOR; when
-// the gap is fixed, expect DECISION_MODIFIED instead.
-func TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest(t *testing.T) {
+// Rollback verifies the decision digest exactly as approve and execute do
+// (gap G8, fixed). An edited decision is refused before any tag lookup, rollback
+// proposal, policy run or tag mutation, even when a candidate tag matching the
+// edited revision exists.
+func TestDeploymentBoundaryRollbackRefusesModifiedDecision(t *testing.T) {
 	bin := buildFakePolicyBinary(t)
 	f := newBoundaryFixture(t, bin, "", nil)
 	dec := f.writeDecision("decision-rollback-edited", "create_release_candidate", "testrepo")
@@ -1031,6 +1031,10 @@ func TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest(t *testing.T) {
 		t.Fatal("fixture error: edit does not change the decision digest")
 	}
 	f.putDecision(dec) // stored digest is now stale
+	// A tag named for the edited revision, so an unverified rollback would
+	// proceed past the tag check.
+	gitIn(t, f.repo, "tag", "howlchangeops/rc-"+strings.Repeat("c", 7))
+	gitIn(t, f.repo, "tag", "-a", "unrelated/keep", "-m", "unrelated")
 	dir := filepath.Join(f.state, "receipts")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
@@ -1039,13 +1043,11 @@ func TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, exit := f.run("rollback", dec.ID)
-	if exit != 1 || res.Error == nil || res.Error.Code == "DECISION_MODIFIED" {
-		t.Fatalf("gap fixed? digest now verified: exit %d %+v", exit, res)
+	f.expectRefusal(res, exit, "denied", "DECISION_MODIFIED")
+	f.assertNoSideEffects() // no new decision, approval, receipt or tag change; policy never ran
+	if got := gitIn(t, f.repo, "tag", "-l"); !strings.Contains(got, "howlchangeops/rc-"+strings.Repeat("c", 7)) || !strings.Contains(got, "unrelated/keep") {
+		t.Fatalf("tags were deleted: %q", got)
 	}
-	// The refusal names the tag derived from the EDITED revision, proving the
-	// unverified decision selected it.
-	expectMessage(t, res, "rc-"+strings.Repeat("c", 7))
-	f.assertNoSideEffects()
 }
 
 // A caller's git repository overrides must not leak into the fixtures, and the

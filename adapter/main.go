@@ -1413,6 +1413,9 @@ func main() {
 		if err := json.Unmarshal(decData, &dec); err != nil {
 			die("failed", "INVALID_INPUT", "Error parsing decision: %v", err)
 		}
+		if dec.Digest != computeDecisionDigest(dec) {
+			die("denied", "DECISION_MODIFIED", "%s", "DENIED: Decision modified")
+		}
 
 		// Verify that this decision was previously executed
 		receiptFile := filepath.Join(receiptsDir, decID+".json")

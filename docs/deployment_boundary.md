@@ -140,7 +140,7 @@ and requires each to be one of the expected read-only calls.
 | Unknown decision refused | `adapter/main.go:1404` | `TestDeploymentBoundaryRollbackRefusals/unknown_decision` |
 | Only executed decisions (`ROLLBACK_NOT_APPLICABLE`) | `adapter/main.go:1414-1416` | `.../decision_never_executed` |
 | Only decisions whose execution verified `PASS` | `adapter/main.go:1419-1421` | `.../execution_did_not_verify` |
-| Rollback verifies no decision digest; an edited decision is accepted (gap G8) | `adapter/main.go:1406-1409` | `TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest` (pins the gap) |
+| Edited decision refused (`DECISION_MODIFIED`), same check as `approve` and `execute`, before any tag lookup | `adapter/main.go` (`rollback`, after the decision is parsed) | `TestDeploymentBoundaryRollbackRefusesModifiedDecision` |
 | Only `create_release_candidate` decisions | `adapter/main.go:1423-1425` | `.../only_release_candidates_can_be_rolled_back` |
 | Only when the candidate tag exists | `adapter/main.go:1438-1440` | `.../candidate_tag_absent` |
 
@@ -167,6 +167,14 @@ elsewhere on this page predate these fixes and may be off by a few lines.
   `.../approval_key_file_whitespace_only`, and the same two names under
   `TestDeploymentBoundaryExecuteRefusals`. The key is read only by `approve`
   and `execute`; `authority sign` does not use this loader.
+
+* **G8. Rollback did not verify the decision digest (fixed).** `rollback` now
+  compares `dec.Digest` with `computeDecisionDigest` and refuses with
+  `DECISION_MODIFIED` (status `denied`) before the receipt check, tag lookup or
+  rollback proposal. Test: `TestDeploymentBoundaryRollbackRefusesModifiedDecision`
+  (edits `Evidence.Revision`, creates a tag named for the edited revision, and
+  asserts no state change, no policy run and no tag removed). The `rev[:7]`
+  slicing in G6 is now reachable only from a digest-verified decision.
 
 ## Gaps
 
@@ -200,8 +208,8 @@ These are documented observations that remain open.
 * **G6. Short-revision slicing.** `rev[:7]` is applied without a length guard in
   `gatherRemoteEvidence` (`adapter/main.go:396`, reachable when the repo has a
   GitHub `origin`), in `gatherEvidence` (`adapter/main.go:476`) and in `rollback`
-  (`adapter/main.go:1432`, from the unverified decision's `Evidence.Revision`;
-  see G8). `gitCommand` returns combined stdout and stderr and
+  (`adapter/main.go:1432`, from the decision's `Evidence.Revision`, now
+  digest-verified; see G8). `gitCommand` returns combined stdout and stderr and
   `gatherEvidence` ignores the error (`adapter/main.go:342-346`), so a repository
   without a usable HEAD normally yields a long git diagnostic, not a short
   revision. A panic requires the captured output to be shorter than 7
@@ -212,20 +220,6 @@ These are documented observations that remain open.
 * **G7. Release archives are linux/amd64 only.** Windows and macOS builds are
   intentionally not published (`.github/workflows/release.yml:67-72`), so there
   is no supported deployment prerequisite set for them.
-* **G8. Rollback does not verify the decision digest.** `rollback` parses the
-  decision (`adapter/main.go:1406-1409`) but, unlike `approve` (`:1081`) and
-  `execute` (`:1157`), never compares `dec.Digest`. Two distinct operations
-  follow. (a) The edited `Evidence.Revision` selects the tag checked when the
-  rollback proposal is created (`adapter/main.go:1432-1436`). (b) The actual
-  deletion, if the rollback is later approved and executed, uses the live
-  `rtEv.CurrentRevision` (`adapter/main.go:1312-1319`), not the decision's
-  revision. The policy evaluation and approval still apply to the proposal.
-  Pinned by `TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest`, which edits
-  `Evidence.Revision` (covered by `computeDecisionDigest`, `adapter/main.go:337-339`)
-  and asserts the recomputed digest differs from the stored one; a mutation that
-  adds a digest check to rollback makes it fail. Suggested follow-up fix, together
-  with G1: add the digest check to rollback and reject empty or short revisions
-  before slicing.
 * **G9. Denied real-policy `execute` leaves `tmp_proposal.json`.** `execute`
   writes `<state>/tmp_proposal.json` and defers its removal
   (`adapter/main.go:1210-1213`), but a non-ALLOW verdict calls `os.Exit(1)`
