@@ -941,10 +941,10 @@ func main() {
 		tmpProp := filepath.Join(baseDir, "tmp_dogfood_proposal.json")
 		propData, _ := json.Marshal(prop)
 		os.WriteFile(tmpProp, propData, 0644)
-		defer os.Remove(tmpProp)
 
 		fmt.Println("4. Evaluating proposal through HowlFrame policy...")
 		res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
+		os.Remove(tmpProp) // explicit: die and os.Exit skip deferred calls
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Evaluation error: %v", err)
 		}
@@ -1216,9 +1216,9 @@ func main() {
 		tmpProp := filepath.Join(baseDir, "tmp_proposal.json")
 		propData, _ := json.Marshal(dec.Proposal)
 		os.WriteFile(tmpProp, propData, 0644)
-		defer os.Remove(tmpProp)
-
+		// Remove explicitly: die and os.Exit below skip deferred calls (gap G9).
 		res, err := invokeHowlFrame(tmpProp, dec.Evidence, rtEv, repoCfg)
+		os.Remove(tmpProp)
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Execution evaluation error: %v", err)
 		}
@@ -1458,10 +1458,10 @@ func main() {
 		tmpProp := filepath.Join(baseDir, "tmp_rollback_proposal.json")
 		propData, _ := json.Marshal(rbProp)
 		os.WriteFile(tmpProp, propData, 0644)
-		defer os.Remove(tmpProp)
 
 		ev, rtEv := gatherEvidence(dec.Proposal.Repo, repoCfg.Path, repoCfg, configDigest)
 		res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
+		os.Remove(tmpProp) // explicit: die and os.Exit skip deferred calls
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Rollback evaluation error: %v", err)
 		}

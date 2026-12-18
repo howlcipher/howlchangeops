@@ -919,10 +919,9 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 		res, exit := f.run("execute", id)
 		f.expectRefusal(res, exit, "awaiting_human", "DENIED")
 		f.assertNoSideEffects()
-		// Gap G9, flip when fixed: the denial os.Exit(1)s past the deferred
-		// cleanup, leaving the temporary proposal in the state directory.
-		if _, err := os.Stat(filepath.Join(f.state, "tmp_proposal.json")); err != nil {
-			t.Fatalf("gap fixed? tmp_proposal.json no longer left behind: %v", err)
+		// Gap G9 (fixed): the denial must not leave the temporary proposal behind.
+		if _, err := os.Stat(filepath.Join(f.state, "tmp_proposal.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("tmp_proposal.json left behind after a denied execute: %v", err)
 		}
 	})
 	t.Run("stale local evidence after approval", func(t *testing.T) {
@@ -1048,6 +1047,48 @@ func TestDeploymentBoundaryRollbackRefusesModifiedDecision(t *testing.T) {
 	if got := gitIn(t, f.repo, "tag", "-l"); !strings.Contains(got, "howlchangeops/rc-"+strings.Repeat("c", 7)) || !strings.Contains(got, "unrelated/keep") {
 		t.Fatalf("tags were deleted: %q", got)
 	}
+}
+
+// A failed policy evaluation exits through die(), which skips deferred
+// cleanup; the temporary proposal files must still be removed (G9, same root
+// cause in execute and rollback). The fake policy exits nonzero here.
+func TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	noTemps := func(t *testing.T, f *boundaryFixture) {
+		t.Helper()
+		for _, n := range []string{"tmp_proposal.json", "tmp_rollback_proposal.json", "tmp_dogfood_proposal.json", "tmp_plan.json"} {
+			if _, err := os.Stat(filepath.Join(f.state, n)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s left behind: %v", n, err)
+			}
+		}
+	}
+	t.Run("execute", func(t *testing.T) {
+		f := newBoundaryFixture(t, bin, "", nil)
+		dec := f.writeDecision("decision-evalerr", "create_release_candidate", "testrepo")
+		f.putApproval(dec, nil, nil)
+		res, exit := f.run("execute", dec.ID)
+		f.expectRefusal(res, exit, "failed", "EVALUATION_ERROR")
+		noTemps(t, f)
+	})
+	t.Run("rollback", func(t *testing.T) {
+		f := newBoundaryFixture(t, bin, "", nil)
+		dec := f.writeDecision("decision-rb-evalerr", "create_release_candidate", "testrepo")
+		rev := gitIn(t, f.repo, "rev-parse", "HEAD")
+		dec.Evidence.Revision = rev
+		dec.Digest = computeDecisionDigest(dec)
+		f.putDecision(dec)
+		gitIn(t, f.repo, "tag", "howlchangeops/rc-"+rev[:7])
+		dir := filepath.Join(f.state, "receipts")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, dec.ID+".json"), []byte(`{"verification":"PASS"}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		res, exit := f.run("rollback", dec.ID)
+		f.expectRefusal(res, exit, "failed", "EVALUATION_ERROR")
+		noTemps(t, f)
+	})
 }
 
 // A caller's git repository overrides must not leak into the fixtures, and the

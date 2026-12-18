@@ -176,6 +176,18 @@ elsewhere on this page predate these fixes and may be off by a few lines.
   asserts no state change, no policy run and no tag removed). The `rev[:7]`
   slicing in G6 is now reachable only from a digest-verified decision.
 
+* **G9. Denied or failed `execute` left `tmp_proposal.json` (fixed).**
+  `os.Exit(1)` and `die` skip deferred functions, so the deferred removal never
+  ran. `execute` now removes `<state>/tmp_proposal.json` immediately after the
+  policy returns, before any exit path. The same pattern in `dogfood`
+  (`tmp_dogfood_proposal.json`) and `rollback` (`tmp_rollback_proposal.json`)
+  was fixed the same way. `plan` keeps its deferred removal; its exit paths
+  occur outside the temporary file's lifetime. Tests: the `execute without
+  approval is not ALLOW` subtest of `TestDeploymentBoundaryRealPolicyGates`
+  (now asserts the file is absent) and
+  `TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal` (execute and
+  rollback evaluation failures).
+
 ## Gaps
 
 These are documented observations that remain open.
@@ -220,11 +232,3 @@ These are documented observations that remain open.
 * **G7. Release archives are linux/amd64 only.** Windows and macOS builds are
   intentionally not published (`.github/workflows/release.yml:67-72`), so there
   is no supported deployment prerequisite set for them.
-* **G9. Denied real-policy `execute` leaves `tmp_proposal.json`.** `execute`
-  writes `<state>/tmp_proposal.json` and defers its removal
-  (`adapter/main.go:1210-1213`), but a non-ALLOW verdict calls `os.Exit(1)`
-  (`adapter/main.go:1235`), which skips deferred functions. The file stays in the
-  state directory (it is overwritten by the next execute and is not part of the
-  decision/approval/receipt snapshot). Pinned by the `execute without approval is
-  not ALLOW` subtest of `TestDeploymentBoundaryRealPolicyGates`; flip it when
-  fixed.
