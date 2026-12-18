@@ -112,7 +112,7 @@ Other Howl components call HowlChangeOps through its command line under the
 }
 ```
 
-Branch on `status`: `ok` (ALLOW, or a completed approve/execute), `awaiting_human` (REQUIRE_APPROVAL), `denied` (a DENY verdict or a refused execution; `error.code` is `DENIED`, `STALE_EVIDENCE`, `STALE_REMOTE_EVIDENCE`, `ALREADY_EXECUTED`, `APPROVAL_EXPIRED`, …), `blocked` (for example `APPROVAL_KEY_MISSING`), `unavailable` (`CONFIG_UNAVAILABLE`, `HOWLFRAME_INCOMPATIBLE`), or `failed`. Exit codes are unchanged: `evaluate` exits 0 for every verdict, and refusals and errors exit 1.
+Branch on `status`: `ok` (ALLOW, or a completed approve/execute), `awaiting_human` (REQUIRE_APPROVAL), `denied` (a DENY verdict or a refused execution; `error.code` is `DENIED`, `STALE_EVIDENCE`, `STALE_REMOTE_EVIDENCE`, `ALREADY_EXECUTED`, `RECEIPT_UNREADABLE`, `APPROVAL_EXPIRED`, …), `blocked` (for example `APPROVAL_KEY_MISSING`, also returned for an empty key file), `unavailable` (`CONFIG_UNAVAILABLE`, `HOWLFRAME_INCOMPATIBLE`), or `failed`. Exit codes are unchanged: `evaluate` exits 0 for every verdict, and refusals and errors exit 1.
 
 ## CLI Usage
 

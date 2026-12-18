@@ -116,7 +116,7 @@ func newBoundaryFixture(t *testing.T, bin, realHowlFrame string, cfgMutate func(
 	} else {
 		f.hfLog = filepath.Join(root, "howlframe-run.log")
 		f.hfBin = filepath.Join(root, "fake_howlframe")
-		script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'HowlFrame 0.1.0'; echo 'HFBC format: 1'; exit 0; fi\necho \"$@\" >> '" + f.hfLog + "'\nexit 1\n"
+		script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'HowlFrame 0.1.0'; echo 'HFBC format: 1'; exit 0; fi\necho \"$@\" >> '" + f.hfLog + "'\nif [ -s \"$5\" ]; then printf 'PROPOSAL_BODY %s\\n' \"$(cat \"$5\")\" >> '" + f.hfLog + "'; else echo \"PROPOSAL_MISSING $5\" >> '" + f.hfLog + "'; fi\nexit 1\n"
 		if err := os.WriteFile(f.hfBin, []byte(script), 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -259,7 +259,13 @@ func (f *boundaryFixture) snap() map[string]string {
 		}
 		for _, e := range entries {
 			sum := "directory"
-			if !e.IsDir() {
+			if e.Type()&os.ModeSymlink != 0 {
+				target, err := os.Readlink(filepath.Join(dir, e.Name()))
+				if err != nil {
+					f.t.Fatal(err)
+				}
+				sum = "symlink to " + target
+			} else if !e.IsDir() {
 				data, err := os.ReadFile(filepath.Join(dir, e.Name()))
 				if err != nil {
 					f.t.Fatal(err)
@@ -292,18 +298,64 @@ func diffSnap(before, after map[string]string) string {
 	return strings.Join(diffs, ", ")
 }
 
+// tempEntries lists tmp_* entries in the state directory.
+func (f *boundaryFixture) tempEntries() []string {
+	f.t.Helper()
+	entries, err := os.ReadDir(f.state)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "tmp_") {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
+// assertEvaluatedProposal requires the fake policy to have read a proposal whose
+// action and repo are this command's, so a stale or foreign file would fail.
+func (f *boundaryFixture) assertEvaluatedProposal(action, repo string) {
+	f.t.Helper()
+	log, _ := os.ReadFile(f.hfLog)
+	if strings.Contains(string(log), "PROPOSAL_MISSING") {
+		f.t.Fatalf("proposal missing or empty when the policy ran: %q", log)
+	}
+	var body string
+	for _, line := range strings.Split(string(log), "\n") {
+		if strings.HasPrefix(line, "PROPOSAL_BODY ") {
+			body = strings.TrimPrefix(line, "PROPOSAL_BODY ")
+		}
+	}
+	var p Proposal
+	if err := json.Unmarshal([]byte(body), &p); err != nil {
+		f.t.Fatalf("policy did not read a proposal (log %q): %v", log, err)
+	}
+	if p.Action != action || p.Repo != repo {
+		f.t.Fatalf("policy evaluated %+v, want action %q repo %q", p, action, repo)
+	}
+}
+
+// assertStateUnchanged fails if the last command changed any decision, approval,
+// receipt or tag (byte-for-byte). It does not look at the policy invocation log.
+func (f *boundaryFixture) assertStateUnchanged() {
+	f.t.Helper()
+	if f.before == nil {
+		f.t.Fatal("assertStateUnchanged without a preceding command")
+	}
+	if d := diffSnap(f.before, f.snap()); d != "" {
+		f.t.Fatalf("refused command changed state: %s", d)
+	}
+}
+
 // assertNoSideEffects fails if the last command changed any decision, approval,
 // receipt or tag (byte-for-byte), or ran the HowlFrame runtime. The fake
 // HowlFrame is installed with a placeholder policy artifact, so it would have
 // been called had evaluation been attempted.
 func (f *boundaryFixture) assertNoSideEffects() {
 	f.t.Helper()
-	if f.before == nil {
-		f.t.Fatal("assertNoSideEffects without a preceding command")
-	}
-	if d := diffSnap(f.before, f.snap()); d != "" {
-		f.t.Fatalf("refused command changed state: %s", d)
-	}
+	f.assertStateUnchanged()
 	if f.hfLog != "" {
 		if data, err := os.ReadFile(f.hfLog); err == nil && len(data) > 0 {
 			f.t.Fatalf("policy ran although the refusal precedes it: %s", data)
@@ -479,6 +531,19 @@ func TestDeploymentBoundaryApproveRefusals(t *testing.T) {
 		f.expectRefusal(res, exit, "blocked", "APPROVAL_KEY_MISSING")
 		f.assertNoSideEffects()
 	})
+	for name, content := range map[string]string{"empty": "", "whitespace only": " \n\t\r\n"} {
+		content := content
+		t.Run("approval key file "+name, func(t *testing.T) {
+			f := newBoundaryFixture(t, bin, "", nil)
+			if err := os.WriteFile(f.key, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			dec := f.writeDecision("decision-blankkey", "create_release_candidate", "testrepo")
+			res, exit := f.run("approve", dec.ID, "--owner-confirmed")
+			f.expectRefusal(res, exit, "blocked", "APPROVAL_KEY_MISSING")
+			f.assertNoSideEffects()
+		})
+	}
 	t.Run("no terminal and no owner-confirmed flag", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-noterm", "create_release_candidate", "testrepo")
@@ -541,6 +606,20 @@ func TestDeploymentBoundaryExecuteRefusals(t *testing.T) {
 		f.expectRefusal(res, exit, "blocked", "APPROVAL_KEY_MISSING")
 		f.assertNoSideEffects()
 	})
+	for name, content := range map[string]string{"empty": "", "whitespace only": " \n\t\r\n"} {
+		content := content
+		t.Run("approval key file "+name, func(t *testing.T) {
+			f := newBoundaryFixture(t, bin, "", nil)
+			dec := f.writeDecision("decision-blankkey", "create_release_candidate", "testrepo")
+			f.putApproval(dec, nil, nil) // validly signed while the key was real
+			if err := os.WriteFile(f.key, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			res, exit := f.run("execute", dec.ID)
+			f.expectRefusal(res, exit, "blocked", "APPROVAL_KEY_MISSING")
+			f.assertNoSideEffects()
+		})
+	}
 	t.Run("approval signature forged", func(t *testing.T) {
 		f := newBoundaryFixture(t, bin, "", nil)
 		dec := f.writeDecision("decision-forged", "create_release_candidate", "testrepo")
@@ -892,10 +971,9 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 		res, exit := f.run("execute", id)
 		f.expectRefusal(res, exit, "awaiting_human", "DENIED")
 		f.assertNoSideEffects()
-		// Gap G9, flip when fixed: the denial os.Exit(1)s past the deferred
-		// cleanup, leaving the temporary proposal in the state directory.
-		if _, err := os.Stat(filepath.Join(f.state, "tmp_proposal.json")); err != nil {
-			t.Fatalf("gap fixed? tmp_proposal.json no longer left behind: %v", err)
+		// Gap G9 (fixed): the denial must not leave the temporary proposal behind.
+		if left := f.tempEntries(); len(left) != 0 {
+			t.Fatalf("temp proposal left behind after a denied execute: %v", left)
 		}
 	})
 	t.Run("stale local evidence after approval", func(t *testing.T) {
@@ -965,12 +1043,9 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 	})
 }
 
-// Gap G3 (docs/deployment_boundary.md), flip when fixed: replay protection in the legacy path
-// only fires when the receipt file can be read. A receipt that exists but is
-// unreadable (here: a directory) is skipped, and execution proceeds to the
-// policy. This test PINS THE CURRENT, UNDESIRABLE BEHAVIOR; if the gap is
-// fixed, change it to expect ALREADY_EXECUTED.
-func TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck(t *testing.T) {
+// A receipt that exists but cannot be read (here: a directory) must not bypass
+// replay protection (gap G3, fixed): execute fails closed before the policy.
+func TestDeploymentBoundaryExecuteRefusesUnreadableReceipt(t *testing.T) {
 	bin := buildFakePolicyBinary(t)
 	f := newBoundaryFixture(t, bin, "", nil)
 	dec := f.writeDecision("decision-unreadable-receipt", "create_release_candidate", "testrepo")
@@ -979,22 +1054,40 @@ func TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck(t *testing.T)
 		t.Fatal(err)
 	}
 	res, exit := f.run("execute", dec.ID)
-	if exit != 1 || res.Error == nil || res.Error.Code == "ALREADY_EXECUTED" {
-		t.Fatalf("gap fixed? replay refusal now fires: exit %d %+v", exit, res)
+	f.expectRefusal(res, exit, "denied", "RECEIPT_UNREADABLE")
+	f.assertNoSideEffects()
+}
+
+// A dangling symlink at the receipt path reads as "not exist" but the receipt
+// write would later follow it, so it must refuse too (gap G3).
+func TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	f := newBoundaryFixture(t, bin, "", nil)
+	dec := f.writeDecision("decision-dangling-receipt", "create_release_candidate", "testrepo")
+	f.putApproval(dec, nil, nil)
+	if err := os.MkdirAll(filepath.Join(f.state, "receipts"), 0755); err != nil {
+		t.Fatal(err)
 	}
-	if res.Error.Code != "EVALUATION_ERROR" {
-		t.Fatalf("unexpected result for pinned gap: %+v", res.Error)
+	target := filepath.Join(f.root, "elsewhere", "receipt-target.json")
+	if err := os.Symlink(target, filepath.Join(f.state, "receipts", dec.ID+".json")); err != nil {
+		t.Fatal(err)
 	}
-	if data, _ := os.ReadFile(f.hfLog); len(data) == 0 {
-		t.Fatal("policy was not reached; the replay check unexpectedly refused")
+	res, exit := f.run("execute", dec.ID)
+	f.expectRefusal(res, exit, "denied", "RECEIPT_UNREADABLE")
+	f.assertNoSideEffects()
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("link target was created: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Dir(target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("link target directory was created: %v", err)
 	}
 }
 
-// Gap G8 (docs/deployment_boundary.md), flip when fixed: rollback does not
-// verify the decision digest, so an edited decision is accepted and its
-// Evidence.Revision selects the tag checked. This PINS THE CURRENT BEHAVIOR; when
-// the gap is fixed, expect DECISION_MODIFIED instead.
-func TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest(t *testing.T) {
+// Rollback verifies the decision digest exactly as approve and execute do
+// (gap G8, fixed). An edited decision is refused before any tag lookup, rollback
+// proposal, policy run or tag mutation, even when a candidate tag matching the
+// edited revision exists.
+func TestDeploymentBoundaryRollbackRefusesModifiedDecision(t *testing.T) {
 	bin := buildFakePolicyBinary(t)
 	f := newBoundaryFixture(t, bin, "", nil)
 	dec := f.writeDecision("decision-rollback-edited", "create_release_candidate", "testrepo")
@@ -1004,6 +1097,10 @@ func TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest(t *testing.T) {
 		t.Fatal("fixture error: edit does not change the decision digest")
 	}
 	f.putDecision(dec) // stored digest is now stale
+	// A tag named for the edited revision, so an unverified rollback would
+	// proceed past the tag check.
+	gitIn(t, f.repo, "tag", "howlchangeops/rc-"+strings.Repeat("c", 7))
+	gitIn(t, f.repo, "tag", "-a", "unrelated/keep", "-m", "unrelated")
 	dir := filepath.Join(f.state, "receipts")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
@@ -1012,13 +1109,259 @@ func TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, exit := f.run("rollback", dec.ID)
-	if exit != 1 || res.Error == nil || res.Error.Code == "DECISION_MODIFIED" {
-		t.Fatalf("gap fixed? digest now verified: exit %d %+v", exit, res)
+	f.expectRefusal(res, exit, "denied", "DECISION_MODIFIED")
+	f.assertNoSideEffects() // no new decision, approval, receipt or tag change; policy never ran
+	if got := gitIn(t, f.repo, "tag", "-l"); !strings.Contains(got, "howlchangeops/rc-"+strings.Repeat("c", 7)) || !strings.Contains(got, "unrelated/keep") {
+		t.Fatalf("tags were deleted: %q", got)
 	}
-	// The refusal names the tag derived from the EDITED revision, proving the
-	// unverified decision selected it.
-	expectMessage(t, res, "rc-"+strings.Repeat("c", 7))
+}
+
+// A failed policy evaluation exits through die(), which skips deferred
+// cleanup; the temporary proposal file must still be removed (G9, same root
+// cause in execute and rollback), but only after the policy has read it. The
+// fake policy logs the proposal's contents at evaluation time, so premature
+// removal, or evaluating some other file, fails these tests.
+func TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	t.Run("execute", func(t *testing.T) {
+		f := newBoundaryFixture(t, bin, "", nil)
+		dec := f.writeDecision("decision-evalerr", "create_release_candidate", "testrepo")
+		f.putApproval(dec, nil, nil)
+		res, exit := f.run("execute", dec.ID)
+		f.expectRefusal(res, exit, "failed", "EVALUATION_ERROR")
+		f.assertStateUnchanged()
+		if left := f.tempEntries(); len(left) != 0 {
+			t.Fatalf("temp files left behind: %v", left)
+		}
+		f.assertEvaluatedProposal("create_release_candidate", "testrepo")
+	})
+	t.Run("rollback", func(t *testing.T) {
+		f := newRollbackReadyFixture(t, bin)
+		res, exit := f.run("rollback", "decision-rb-evalerr")
+		f.expectRefusal(res, exit, "failed", "EVALUATION_ERROR")
+		f.assertStateUnchanged()
+		if left := f.tempEntries(); len(left) != 0 {
+			t.Fatalf("temp files left behind: %v", left)
+		}
+		f.assertEvaluatedProposal("rollback_release_candidate", "testrepo")
+	})
+}
+
+// newRollbackReadyFixture holds an executed (PASS receipt) release-candidate
+// decision whose candidate tag exists, so rollback reaches the policy.
+func newRollbackReadyFixture(t *testing.T, bin string) *boundaryFixture {
+	t.Helper()
+	f := newBoundaryFixture(t, bin, "", nil)
+	dec := f.writeDecision("decision-rb-evalerr", "create_release_candidate", "testrepo")
+	rev := gitIn(t, f.repo, "rev-parse", "HEAD")
+	gitIn(t, f.repo, "tag", "howlchangeops/rc-"+rev[:7])
+	dir := filepath.Join(f.state, "receipts")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, dec.ID+".json"), []byte(`{"verification":"PASS"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// gatherEvidence can panic on a short revision (gap G6, still open). A panic in
+// rollback must not leave a temporary proposal behind. The deferred removal is
+// what covers panics; creating the file only after evidence is gathered is
+// extra protection. A fake git
+// reports a 3-character HEAD to force the panic; all other git calls pass through.
+func TestDeploymentBoundaryRollbackPanicLeavesNoTempProposal(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	f := newRollbackReadyFixture(t, bin)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found")
+	}
+	dir := filepath.Join(f.home, "fakegit")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nif [ \"$1\" = rev-parse ] && [ \"$2\" = HEAD ]; then echo abc; exit 0; fi\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	f.extra = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")}
+	out, exit := f.runText("rollback", "decision-rb-evalerr")
+	if exit == 0 || !strings.Contains(out, "panic") {
+		t.Fatalf("expected the short-revision panic: exit %d, output %q", exit, out)
+	}
+	if left := f.tempEntries(); len(left) != 0 {
+		t.Fatalf("temp files left behind after a panic: %v", left)
+	}
+	f.assertStateUnchanged()
+}
+
+// Proposals live under unique names (os.CreateTemp), so concurrent runs cannot
+// replace or delete each other's file. Entries already sitting at the old fixed
+// names (regular file, directory, symlink) must be neither read, followed,
+// replaced nor removed: the policy must evaluate this run's own proposal.
+func TestDeploymentBoundaryTempProposalIgnoresOldFixedNames(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	kinds := []struct {
+		name, temp, action string
+		setup              func(t *testing.T) (*boundaryFixture, string)
+	}{
+		{"execute", "tmp_proposal.json", "create_release_candidate", func(t *testing.T) (*boundaryFixture, string) {
+			f := newBoundaryFixture(t, bin, "", nil)
+			dec := f.writeDecision("decision-fixed-name", "create_release_candidate", "testrepo")
+			f.putApproval(dec, nil, nil)
+			return f, dec.ID
+		}},
+		{"rollback", "tmp_rollback_proposal.json", "rollback_release_candidate", func(t *testing.T) (*boundaryFixture, string) {
+			return newRollbackReadyFixture(t, bin), "decision-rb-evalerr"
+		}},
+	}
+	for _, k := range kinds {
+		k := k
+		for _, shape := range []string{"regular file", "directory", "symlink"} {
+			shape := shape
+			t.Run(k.name+"/"+shape, func(t *testing.T) {
+				f, id := k.setup(t)
+				planted := filepath.Join(f.state, k.temp)
+				victim := filepath.Join(f.root, "victim.txt")
+				foreign := `{"action":"foreign_action","repo":"foreign_repo"}`
+				switch shape {
+				case "regular file":
+					if err := os.WriteFile(planted, []byte(foreign), 0644); err != nil {
+						t.Fatal(err)
+					}
+				case "directory":
+					if err := os.Mkdir(planted, 0755); err != nil { // empty: os.Remove would delete it
+						t.Fatal(err)
+					}
+				case "symlink":
+					if err := os.WriteFile(victim, []byte(foreign), 0644); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(victim, planted); err != nil {
+						t.Fatal(err)
+					}
+				}
+				res, exit := f.run(k.name, id)
+				f.expectRefusal(res, exit, "failed", "EVALUATION_ERROR") // reached the (failing) fake policy
+				f.assertStateUnchanged()
+				f.assertEvaluatedProposal(k.action, "testrepo")
+				fi, err := os.Lstat(planted)
+				if err != nil {
+					t.Fatalf("planted %s was removed: %v", shape, err)
+				}
+				switch shape {
+				case "regular file":
+					if b, _ := os.ReadFile(planted); string(b) != foreign {
+						t.Fatalf("planted file was rewritten: %q", b)
+					}
+				case "directory":
+					if !fi.IsDir() {
+						t.Fatal("planted directory was replaced")
+					}
+				case "symlink":
+					if fi.Mode()&os.ModeSymlink == 0 {
+						t.Fatal("planted symlink was replaced")
+					}
+					if b, _ := os.ReadFile(victim); string(b) != foreign {
+						t.Fatalf("symlink target was written: %q", b)
+					}
+				}
+				if left := f.tempEntries(); len(left) != 1 || left[0] != k.temp {
+					t.Fatalf("unexpected temp entries: %v", left)
+				}
+			})
+		}
+	}
+}
+
+// If the temporary proposal cannot be created, the command fails before the
+// policy runs. A read-only state directory forces the failure; skipped as root,
+// where permissions do not apply.
+func TestDeploymentBoundaryProposalWriteFailureRefusesBeforePolicy(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions do not bind root")
+	}
+	bin := buildFakePolicyBinary(t)
+	lock := func(t *testing.T, f *boundaryFixture) {
+		if err := os.Chmod(f.state, 0555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(f.state, 0755) })
+	}
+	t.Run("execute", func(t *testing.T) {
+		f := newBoundaryFixture(t, bin, "", nil)
+		dec := f.writeDecision("decision-writefail", "create_release_candidate", "testrepo")
+		f.putApproval(dec, nil, nil)
+		lock(t, f)
+		res, exit := f.run("execute", dec.ID)
+		f.expectRefusal(res, exit, "failed", "PROPOSAL_WRITE_FAILED")
+		f.assertNoSideEffects()
+	})
+	t.Run("rollback", func(t *testing.T) {
+		f := newRollbackReadyFixture(t, bin)
+		lock(t, f)
+		res, exit := f.run("rollback", "decision-rb-evalerr")
+		f.expectRefusal(res, exit, "failed", "PROPOSAL_WRITE_FAILED")
+		f.assertNoSideEffects()
+	})
+}
+
+// Every temporary-proposal removal must go through removeTempProposal, which
+// reports a failed removal on stderr; a bare os.Remove anywhere in main.go
+// would discard the error silently. Source guard, since a removal failure is
+// hard to provoke from a test.
+func TestTempProposalCleanupNeverDiscardsErrors(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	start := strings.Index(text, "func removeTempProposal(")
+	if start < 0 {
+		t.Fatal("removeTempProposal not found")
+	}
+	end := start + strings.Index(text[start:], "\n}\n")
+	for _, name := range []string{"os.Remove(", "os.RemoveAll("} {
+		for off := 0; ; {
+			i := strings.Index(text[off:], name)
+			if i < 0 {
+				break
+			}
+			pos := off + i
+			if pos < start || pos > end {
+				line := 1 + strings.Count(text[:pos], "\n")
+				t.Errorf("main.go:%d calls %s outside removeTempProposal", line, name)
+			}
+			off = pos + len(name)
+		}
+	}
+}
+
+// A symlink at the receipt path is refused even when it points at a readable,
+// valid receipt: the receipt write must never follow a link (gap G3).
+func TestDeploymentBoundaryExecuteRefusesLiveReceiptSymlink(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	f := newBoundaryFixture(t, bin, "", nil)
+	dec := f.writeDecision("decision-live-receipt-link", "create_release_candidate", "testrepo")
+	f.putApproval(dec, nil, nil)
+	if err := os.MkdirAll(filepath.Join(f.state, "receipts"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(f.root, "real-receipt.json")
+	body := []byte(`{"verification":"PASS"}`)
+	if err := os.WriteFile(target, body, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(f.state, "receipts", dec.ID+".json")); err != nil {
+		t.Fatal(err)
+	}
+	res, exit := f.run("execute", dec.ID)
+	f.expectRefusal(res, exit, "denied", "RECEIPT_UNREADABLE")
 	f.assertNoSideEffects()
+	if b, err := os.ReadFile(target); err != nil || string(b) != string(body) {
+		t.Fatalf("link target changed: %q %v", b, err)
+	}
 }
 
 // A caller's git repository overrides must not leak into the fixtures, and the

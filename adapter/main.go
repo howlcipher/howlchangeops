@@ -297,6 +297,40 @@ func validateActionName(action string) error {
 	return nil
 }
 
+// writeTempProposal writes the proposal handed to HowlFrame to a uniquely named
+// file in dir (os.CreateTemp: created exclusively with mode 0600, never
+// following a link) and returns its path. Unique names mean concurrent runs
+// sharing a state directory cannot replace or delete each other's proposal
+// before HowlFrame reads it, and an entry already sitting at any other name is
+// never touched. If the file cannot be created or written, the command fails
+// before the policy runs and the partial file this call created is removed.
+// Callers pass the returned path to invokeHowlFrame and remove exactly that
+// path with removeTempProposal.
+func writeTempProposal(dir, pattern string, data []byte) string {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		die("failed", "PROPOSAL_WRITE_FAILED", "Cannot create temporary proposal in %s: %v", dir, err)
+	}
+	path := f.Name()
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		removeTempProposal(path)
+		die("failed", "PROPOSAL_WRITE_FAILED", "Cannot write temporary proposal %s: %v", path, werr)
+	}
+	return path
+}
+
+// removeTempProposal removes a temporary proposal. A missing file is fine; any
+// other failure is reported on stderr and does not change the command result.
+func removeTempProposal(path string) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "warning: cannot remove temporary proposal %s: %v\n", path, err)
+	}
+}
+
 func getApprovalKey() []byte {
 	keyFile := os.Getenv("HOWLCHANGEOPS_APPROVAL_KEY_FILE")
 	if keyFile == "" {
@@ -307,6 +341,12 @@ func getApprovalKey() []byte {
 	}
 	key, err := os.ReadFile(keyFile)
 	if err != nil {
+		return nil
+	}
+	// An empty or whitespace-only file is a valid HMAC key but proves nothing:
+	// anyone can mint approvals with it. Treat it as no key (gap G1). No minimum
+	// length is enforced; none is specified by the docs.
+	if len(strings.TrimSpace(string(key))) == 0 {
 		return nil
 	}
 	return key
@@ -870,9 +910,6 @@ func main() {
 			"rollback_release_candidate",
 		}
 
-		tmpProp := filepath.Join(baseDir, "tmp_plan.json")
-		defer os.Remove(tmpProp)
-
 		fmt.Printf("Plan for repository: %s (revision: %s)\n", repoID, ev.Revision[:7])
 		fmt.Printf("Evidence Identity: %s\n", rtEv.EvidenceDigest[:16])
 		if rtEv.EvidenceAge != "" {
@@ -883,9 +920,11 @@ func main() {
 		for _, act := range actions {
 			prop := Proposal{Action: act, Repo: repoID, Reason: "plan simulation"}
 			propData, _ := json.Marshal(prop)
-			os.WriteFile(tmpProp, propData, 0644)
+			tmpProp := writeTempProposal(baseDir, "tmp_plan-*.json", propData)
+			defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers the normal path
 
 			res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
+			removeTempProposal(tmpProp)
 			if err != nil {
 				fmt.Printf("%-30s ERROR — %v\n", act, err)
 				continue
@@ -932,13 +971,13 @@ func main() {
 			Confidence: 1.0,
 		}
 
-		tmpProp := filepath.Join(baseDir, "tmp_dogfood_proposal.json")
 		propData, _ := json.Marshal(prop)
-		os.WriteFile(tmpProp, propData, 0644)
-		defer os.Remove(tmpProp)
+		tmpProp := writeTempProposal(baseDir, "tmp_dogfood_proposal-*.json", propData)
+		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
 
 		fmt.Println("4. Evaluating proposal through HowlFrame policy...")
 		res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
+		removeTempProposal(tmpProp) // explicit: die and os.Exit skip deferred calls
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Evaluation error: %v", err)
 		}
@@ -1084,7 +1123,7 @@ func main() {
 
 		key := getApprovalKey()
 		if key == nil {
-			die("blocked", "APPROVAL_KEY_MISSING", "%s", "DENIED: HOWLCHANGEOPS_APPROVAL_KEY_FILE / CHANGEOPS_APPROVAL_KEY_FILE not set or invalid")
+			die("blocked", "APPROVAL_KEY_MISSING", "%s", "DENIED: HOWLCHANGEOPS_APPROVAL_KEY_FILE / CHANGEOPS_APPROVAL_KEY_FILE not set, unreadable or empty")
 		}
 
 		// Legacy cooperative confirmation records a caller assertion only.
@@ -1165,9 +1204,25 @@ func main() {
 
 		// Replay protection - check existing receipts
 		receiptFile := filepath.Join(receiptsDir, decID+".json")
-		if recData, err := os.ReadFile(receiptFile); err == nil {
+		// Lstat, not Stat: any entry at the path (file, directory, or a symlink,
+		// live or dangling) that is not a readable regular file fails closed (gap
+		// G3). A dangling symlink would otherwise look absent and the later
+		// receipt write would follow it.
+		var prevData []byte
+		var recErr error
+		if fi, lerr := os.Lstat(receiptFile); lerr != nil {
+			recErr = lerr
+		} else if !fi.Mode().IsRegular() {
+			die("denied", "RECEIPT_UNREADABLE", "DENIED: Receipt for decision %s exists but is not a regular file (%s)", decID, fi.Mode().Type())
+		} else {
+			prevData, recErr = os.ReadFile(receiptFile)
+		}
+		if recErr != nil && !os.IsNotExist(recErr) {
+			die("denied", "RECEIPT_UNREADABLE", "DENIED: Receipt for decision %s exists but cannot be read: %v", decID, recErr)
+		}
+		if recErr == nil {
 			var prevRec ExecutionReceipt
-			if json.Unmarshal(recData, &prevRec) == nil {
+			if json.Unmarshal(prevData, &prevRec) == nil {
 				if prevRec.Verification == "PASS" {
 					die("denied", "ALREADY_EXECUTED", "%s", "DENIED: Decision already executed successfully")
 				}
@@ -1186,7 +1241,7 @@ func main() {
 
 		key := getApprovalKey()
 		if key == nil {
-			die("blocked", "APPROVAL_KEY_MISSING", "%s", "DENIED: HOWLCHANGEOPS_APPROVAL_KEY_FILE / CHANGEOPS_APPROVAL_KEY_FILE not set")
+			die("blocked", "APPROVAL_KEY_MISSING", "%s", "DENIED: HOWLCHANGEOPS_APPROVAL_KEY_FILE / CHANGEOPS_APPROVAL_KEY_FILE not set, unreadable or empty")
 		}
 
 		// Check for valid approval
@@ -1207,12 +1262,11 @@ func main() {
 		}
 
 		// Write proposal back to a temp file for HowlFrame
-		tmpProp := filepath.Join(baseDir, "tmp_proposal.json")
 		propData, _ := json.Marshal(dec.Proposal)
-		os.WriteFile(tmpProp, propData, 0644)
-		defer os.Remove(tmpProp)
-
+		tmpProp := writeTempProposal(baseDir, "tmp_proposal-*.json", propData)
+		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
 		res, err := invokeHowlFrame(tmpProp, dec.Evidence, rtEv, repoCfg)
+		removeTempProposal(tmpProp) // explicit: die and os.Exit skip deferred calls (gap G9)
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Execution evaluation error: %v", err)
 		}
@@ -1407,6 +1461,9 @@ func main() {
 		if err := json.Unmarshal(decData, &dec); err != nil {
 			die("failed", "INVALID_INPUT", "Error parsing decision: %v", err)
 		}
+		if dec.Digest != computeDecisionDigest(dec) {
+			die("denied", "DECISION_MODIFIED", "%s", "DENIED: Decision modified")
+		}
 
 		// Verify that this decision was previously executed
 		receiptFile := filepath.Join(receiptsDir, decID+".json")
@@ -1446,13 +1503,14 @@ func main() {
 			Confidence: 1.0,
 		}
 
-		tmpProp := filepath.Join(baseDir, "tmp_rollback_proposal.json")
 		propData, _ := json.Marshal(rbProp)
-		os.WriteFile(tmpProp, propData, 0644)
-		defer os.Remove(tmpProp)
 
+		// Gather evidence before creating the file: gatherEvidence can panic (gap G6).
 		ev, rtEv := gatherEvidence(dec.Proposal.Repo, repoCfg.Path, repoCfg, configDigest)
+		tmpProp := writeTempProposal(baseDir, "tmp_rollback_proposal-*.json", propData)
+		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
 		res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
+		removeTempProposal(tmpProp) // explicit: die and os.Exit skip deferred calls
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Rollback evaluation error: %v", err)
 		}

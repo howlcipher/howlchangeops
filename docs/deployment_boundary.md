@@ -23,7 +23,7 @@ Task record: `verify_deployment_boundary`.
 | GitHub (optional) | `gh` on `PATH` only when a repo has a `github.com` `origin`; remote evidence is skipped otherwise | `adapter/main.go:368-390` |
 | Configuration | A set `HOWLCHANGEOPS_CONFIG` (or `CHANGEOPS_CONFIG`) is used alone and disables every fallback (`adapter/interop.go:122-127`); otherwise the first readable of `$XDG_CONFIG_HOME/howlchangeops/howlchangeops-config.json` (default `~/.config/howlchangeops/`), then `config/howlchangeops-config.json`, then `config/changeops-config.json` in the working directory. No configuration means `CONFIG_UNAVAILABLE` | `adapter/interop.go:121-137`, `adapter/main.go:784`, `TestConfigCandidatesPreferExplicitThenXDG`, `TestJSONEnvelopesWithoutConfiguration` |
 | Per-repo configuration | `path`, `allowed_branches`, `allowed_actions`, `validation_profile` (`go` or `python-stdlib`; anything else is refused) | `adapter/main.go:97-107`, `adapter/main.go:533`, `TestUnsupportedProfilePublicCommands` |
-| Credentials: approval key | A readable file named by `HOWLCHANGEOPS_APPROVAL_KEY_FILE` (or `CHANGEOPS_APPROVAL_KEY_FILE`), outside the repository. Without it `approve` and `execute` are refused | `adapter/main.go:300-313`, `adapter/main.go:1086`, `adapter/main.go:1188`, `TestDeploymentBoundaryApproveRefusals`, `TestDeploymentBoundaryExecuteRefusals` |
+| Credentials: approval key | A readable, non-blank file named by `HOWLCHANGEOPS_APPROVAL_KEY_FILE` (or `CHANGEOPS_APPROVAL_KEY_FILE`), outside the repository. Without it, or with an empty or whitespace-only file, `approve` and `execute` are refused | `adapter/main.go:300-313`, `adapter/main.go:1086`, `adapter/main.go:1188`, `TestDeploymentBoundaryApproveRefusals`, `TestDeploymentBoundaryExecuteRefusals` |
 | Credentials: GitHub | Whatever `gh` is already authenticated with; HowlChangeOps stores none | `adapter/main.go:361-366` |
 | State directory | `HOWLCHANGEOPS_BASE` (or `CHANGEOPS_BASE`), else an existing `.howlchangeops`, else an existing legacy `.changeops`, in the working directory (`adapter/main.go:229-236`). On a fresh install the default `.howlchangeops` is created by `initDirs` (`adapter/main.go:221`, `:243-246`). Holds decisions, approvals, receipts and history | `adapter/main.go:228-247` |
 | Host trust | The binary, policy, configuration, key file and state directory must not be writable by the proposer. This is an assumption, not an enforced check | `docs/threat_model.md`, [Gaps](#gaps) G2, G3 |
@@ -114,7 +114,7 @@ and requires each to be one of the expected read-only calls.
 | --- | --- | --- |
 | Unknown decision refused (`DECISION_NOT_FOUND`) | `adapter/main.go:1077` | `TestDeploymentBoundaryApproveRefusals/unknown_decision` |
 | Edited decision refused (`DECISION_MODIFIED`) | `adapter/main.go:1081-1083` | `.../modified_decision` |
-| No approval key: refused, nothing written (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1086-1088` | `.../approval_key_not_configured`, `.../approval_key_file_unreadable` |
+| No usable approval key (unset, unreadable, empty or whitespace-only): refused, nothing written (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1086-1088` (`getApprovalKey`) | `.../approval_key_not_configured`, `.../approval_key_file_unreadable`, `.../approval_key_file_empty`, `.../approval_key_file_whitespace_only` |
 | No terminal and no `--owner-confirmed`: refused (`OWNER_CONFIRMATION_REQUIRED`) | `adapter/main.go:1095-1098` | `.../no_terminal_and_no_owner-confirmed_flag` |
 | Approval records the confirmation kind and the guarantee `cooperative_confirmation_only`, both HMAC-signed | `adapter/main.go:1105-1123` | `TestConfirmationIsSigned`, `TestAuthorizationGuaranteeIsSigned` (`adapter/approval_owner_test.go`) |
 
@@ -124,9 +124,9 @@ and requires each to be one of the expected read-only calls.
 | --- | --- | --- |
 | Unknown decision refused (`DECISION_NOT_FOUND`) | `adapter/main.go:1153` | `TestDeploymentBoundaryExecuteRefusals/unknown_decision` |
 | Edited decision refused (`DECISION_MODIFIED`) | `adapter/main.go:1157-1159` | `.../modified_decision` |
-| Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); an unreadable receipt bypasses it (gap G3) | `adapter/main.go:1166-1177` | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck` (pins the bypass); shell replay scenario in `tests/adversarial_test.sh` |
+| Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); anything at the receipt path that is not a readable regular file (unreadable file, directory, symlink live or dangling) is refused too (`RECEIPT_UNREADABLE`) | `adapter/main.go:1166-1180` | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt`, `TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink`, `TestDeploymentBoundaryExecuteRefusesLiveReceiptSymlink`; shell replay scenario in `tests/adversarial_test.sh` |
 | Decision for a repo absent from the trusted config refused (`UNKNOWN_REPOSITORY`) | `adapter/main.go:1179-1182` | `.../repository_not_in_trusted_configuration` |
-| No approval key: refused (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1188-1190` | `.../approval_key_not_configured` |
+| No usable approval key (as for `approve`): refused (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1188-1190` (`getApprovalKey`) | `.../approval_key_not_configured`, `.../approval_key_file_empty`, `.../approval_key_file_whitespace_only` |
 | Forged or edited approval refused (`APPROVAL_INVALID`) | `adapter/main.go:1197-1206` | `.../approval_signature_forged`, `.../approval_edited_after_signing`; shell scenarios 1 and 2 in `tests/adversarial_test.sh` |
 | Approval bound to a different decision digest refused (`APPROVAL_INVALID`) | `adapter/main.go:1197` | `.../validly_signed_approval_bound_to_a_different_decision_digest` |
 | Expired approval refused (`APPROVAL_EXPIRED`) | `adapter/main.go:1199-1203` | `.../approval_expired` |
@@ -140,7 +140,7 @@ and requires each to be one of the expected read-only calls.
 | Unknown decision refused | `adapter/main.go:1404` | `TestDeploymentBoundaryRollbackRefusals/unknown_decision` |
 | Only executed decisions (`ROLLBACK_NOT_APPLICABLE`) | `adapter/main.go:1414-1416` | `.../decision_never_executed` |
 | Only decisions whose execution verified `PASS` | `adapter/main.go:1419-1421` | `.../execution_did_not_verify` |
-| Rollback verifies no decision digest; an edited decision is accepted (gap G8) | `adapter/main.go:1406-1409` | `TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest` (pins the gap) |
+| Edited decision refused (`DECISION_MODIFIED`), same check as `approve` and `execute`, before any tag lookup | `adapter/main.go` (`rollback`, after the decision is parsed) | `TestDeploymentBoundaryRollbackRefusesModifiedDecision` |
 | Only `create_release_candidate` decisions | `adapter/main.go:1423-1425` | `.../only_release_candidates_can_be_rolled_back` |
 | Only when the candidate tag exists | `adapter/main.go:1438-1440` | `.../candidate_tag_absent` |
 
@@ -153,17 +153,87 @@ and requires each to be one of the expected read-only calls.
 | Forged, expired, replayed, tampered, unavailable-authority approvals refused by the ledger/executor | `internal/authority/executor.go`, `internal/authority/ledger.go`, `internal/approval/verify.go` | `internal/authority/*_test.go`, `internal/approval/verify_test.go`, `TestModelBCriterion1` to `9` |
 | Ledger refuses unsafe paths, missing/corrupt storage, no-cgo, Windows | `internal/authority/ledger.go`, `internal/authority/paths_*.go`, `internal/authority/sqlite_nocgo.go` | `internal/authority/storage_test.go`, `TestWithoutCGORefusesAuthorityStorage` |
 
+## Closed gaps
+
+Fixed under task record `close_approval_and_rollback_gaps`. Line numbers
+elsewhere on this page predate these fixes and may be off by a few lines.
+
+* **G1. Empty approval key accepted (fixed).** `getApprovalKey` now treats an
+  empty or whitespace-only key file as no key, so `approve` and `execute` refuse
+  with `APPROVAL_KEY_MISSING` (the code already used when the key is missing or
+  unreadable) and write nothing. No minimum length is enforced, because neither
+  the code nor the docs specify one. Tests:
+  `TestDeploymentBoundaryApproveRefusals/approval_key_file_empty` and
+  `.../approval_key_file_whitespace_only`, and the same two names under
+  `TestDeploymentBoundaryExecuteRefusals`. The key is read only by `approve`
+  and `execute`; `authority sign` does not use this loader.
+
+* **G8. Rollback did not verify the decision digest (fixed).** `rollback` now
+  compares `dec.Digest` with `computeDecisionDigest` and refuses with
+  `DECISION_MODIFIED` (status `denied`) before the receipt check, tag lookup or
+  rollback proposal. Test: `TestDeploymentBoundaryRollbackRefusesModifiedDecision`
+  (edits `Evidence.Revision`, creates a tag named for the edited revision, and
+  asserts no state change, no policy run and no tag removed). The digest is an
+  unkeyed SHA-256, so anyone who can write the decision file can recompute it:
+  the check detects accidental or naive edits under the trusted-local-state
+  assumption (G2, G3), not a deliberate local attacker. It does not make the
+  `rev[:7]` slicing in G6 safe.
+
+* **G9. Denied or failed `execute` left `tmp_proposal.json` (fixed).**
+  `os.Exit(1)` and `die` skip deferred functions, so the deferred removal never
+  ran. In addition, the proposal handed to HowlFrame lived at a fixed name in
+  the shared state directory, so two concurrent runs could replace each other's
+  file before HowlFrame read it (one run acting on a verdict computed for the
+  other's proposal) and one run's cleanup could delete the other's file. Both
+  are fixed. `execute`, `rollback`, `dogfood` and `plan` now write the proposal
+  with `os.CreateTemp` to a unique name (`tmp_proposal-*.json`,
+  `tmp_rollback_proposal-*.json`, `tmp_dogfood_proposal-*.json`,
+  `tmp_plan-*.json`; created exclusively, mode 0600, no link following), pass
+  that exact path to HowlFrame and remove exactly that path right after the
+  policy returns (before any `die` or `os.Exit`), with a deferred removal that
+  covers panics. `rollback` also gathers evidence before creating its file
+  (extra protection, since `gatherEvidence` can panic, G6). What is guaranteed:
+  a run only ever removes the file it created, and that file is removed on
+  every normal, `die`/`os.Exit` and panic path after it is created. If the
+  removal fails (other than "not found") a warning is written to stderr and the
+  command result is unchanged. If the file cannot be created or written, the
+  command fails with `PROPOSAL_WRITE_FAILED` (status `failed`) before the policy
+  runs. Not guaranteed: a SIGKILL, SIGINT, SIGTERM (there is no signal handler)
+  or power loss between creation and removal leaves a uniquely named file in
+  the state directory; nothing reads or reuses it, and it is safe to delete.
+  Entries at the old fixed names (`tmp_proposal.json` and the others) are
+  neither read, replaced nor removed. Tests: the `execute without approval is
+  not ALLOW` subtest of `TestDeploymentBoundaryRealPolicyGates`,
+  `TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal` (the fake policy
+  logs the proposal's contents, and the test requires this command's action and
+  repo, so a stale or foreign file fails; state unchanged),
+  `TestDeploymentBoundaryTempProposalIgnoresOldFixedNames` (regular file,
+  directory and symlink planted at the old names survive untouched and are not
+  evaluated), `TestDeploymentBoundaryRollbackPanicLeavesNoTempProposal`,
+  `TestDeploymentBoundaryProposalWriteFailureRefusesBeforePolicy` (read-only
+  state directory; skipped as root) and `TestTempProposalCleanupNeverDiscardsErrors`
+  (source guard: the only `os.Remove` in `main.go` is inside
+  `removeTempProposal`). `dogfood` and `plan` share the helper but have no
+  test of their own.
+
+* **G3 (part). Unreadable receipt bypassed replay protection (fixed).** The
+  guard was `if recData, err := os.ReadFile(receiptFile); err == nil`, so a
+  receipt that existed but could not be read (for example a directory at that
+  path) skipped the check, and a dangling symlink there looked absent so the
+  later receipt write would follow it. `execute` now uses `Lstat` and refuses
+  with `RECEIPT_UNREADABLE` (status `denied`) when anything exists at the
+  receipt path that is not a readable regular file, before the policy runs.
+  Tests: `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt` and
+  `TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink` and
+  `TestDeploymentBoundaryExecuteRefusesLiveReceiptSymlink` (a link to a valid
+  receipt is refused too, target unchanged). Deleting a
+  receipt still permits re-execution, which remains the host-trust assumption
+  under G3 below.
+
 ## Gaps
 
-These are documented observations. None was changed as part of this task.
+These are documented observations that remain open.
 
-* **G1. Empty approval key accepted.** `getApprovalKey` returns the file
-  contents with no length check (`adapter/main.go:300-313`), and the callers
-  only test for `nil` (`adapter/main.go:1086`, `:1188`). An empty key file is
-  therefore a valid HMAC key. Observed with a fixture: `approve
-  --owner-confirmed` exits 0 with an empty key file. No test pins this; no
-  refusal exists. The README says the key must point to "a secure key" but the
-  code does not enforce length, permissions, or location outside the repository.
 * **G2. No protected deployment.** Independent owner authentication, credential
   custody, a protected executor and durable replay protection are not deployed
   (`README.md`, "Model B deployment status"; `docs/security/protected-authority.md`).
@@ -171,10 +241,11 @@ These are documented observations. None was changed as part of this task.
   read the key file and mint approvals. The refusals above bound honest or
   prompt-injected callers, not a same-UID attacker.
 * **G3. Local state is trusted, not protected.** Replay protection in the legacy
-  path is the presence of `receipts/<id>.json` in the state directory
-  (`adapter/main.go:1166-1177`); deleting it permits a second execution, and a receipt that exists but cannot be read (for example a directory at that path) skips the check entirely because the guard is `if recData, err := os.ReadFile(receiptFile); err == nil` (`adapter/main.go:1168`). Verified: execution then proceeds to the policy (`TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck` pins this current behavior; change it when fixed). Configuration,
-  policy and key files are not permission-checked. `docs/threat_model.md` states
-  these as host-trust assumptions; no code enforces them.
+  path is the presence of `receipts/<id>.json` in the state directory;
+  deleting it permits a second execution. Configuration, policy and key files
+  are not permission-checked. `docs/threat_model.md` states these as host-trust
+  assumptions; no code enforces them. (The narrower bypass, a receipt that
+  exists but cannot be read, is closed; see Closed gaps.)
 * **G4. `executeModelB` is unreachable.** `adapter/authority.go:361` is called
   only from `adapter/main.go:1162`, which the `model_b` gate at
   `adapter/main.go:793-799` pre-empts. This matches the documented unconditional
@@ -192,37 +263,23 @@ These are documented observations. None was changed as part of this task.
 * **G6. Short-revision slicing.** `rev[:7]` is applied without a length guard in
   `gatherRemoteEvidence` (`adapter/main.go:396`, reachable when the repo has a
   GitHub `origin`), in `gatherEvidence` (`adapter/main.go:476`) and in `rollback`
-  (`adapter/main.go:1432`, from the unverified decision's `Evidence.Revision`;
-  see G8). `gitCommand` returns combined stdout and stderr and
+  (`adapter/main.go:1432`, from the decision's `Evidence.Revision`, now
+  checked by the unkeyed digest; see G8). `gitCommand` returns combined stdout and stderr and
   `gatherEvidence` ignores the error (`adapter/main.go:342-346`), so a repository
   without a usable HEAD normally yields a long git diagnostic, not a short
   revision. A panic requires the captured output to be shorter than 7
   characters, for example a hand-edited decision with a short
   `Evidence.Revision` at `:1432`. The execute path (`adapter/main.go:1246`)
   slices the live `rev-parse` result, not the decision. Not exercised by a test;
-  recorded only.
+  recorded only. The short-revision panic remains unfixed: `rollback` now creates
+  its temporary proposal only after `gatherEvidence`, and `execute` and
+  `dogfood` keep a deferred removal, so a panic no longer leaves a temp file
+  (`TestDeploymentBoundaryRollbackPanicLeavesNoTempProposal`).
 * **G7. Release archives are linux/amd64 only.** Windows and macOS builds are
   intentionally not published (`.github/workflows/release.yml:67-72`), so there
   is no supported deployment prerequisite set for them.
-* **G8. Rollback does not verify the decision digest.** `rollback` parses the
-  decision (`adapter/main.go:1406-1409`) but, unlike `approve` (`:1081`) and
-  `execute` (`:1157`), never compares `dec.Digest`. Two distinct operations
-  follow. (a) The edited `Evidence.Revision` selects the tag checked when the
-  rollback proposal is created (`adapter/main.go:1432-1436`). (b) The actual
-  deletion, if the rollback is later approved and executed, uses the live
-  `rtEv.CurrentRevision` (`adapter/main.go:1312-1319`), not the decision's
-  revision. The policy evaluation and approval still apply to the proposal.
-  Pinned by `TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest`, which edits
-  `Evidence.Revision` (covered by `computeDecisionDigest`, `adapter/main.go:337-339`)
-  and asserts the recomputed digest differs from the stored one; a mutation that
-  adds a digest check to rollback makes it fail. Suggested follow-up fix, together
-  with G1: add the digest check to rollback and reject empty or short revisions
-  before slicing.
-* **G9. Denied real-policy `execute` leaves `tmp_proposal.json`.** `execute`
-  writes `<state>/tmp_proposal.json` and defers its removal
-  (`adapter/main.go:1210-1213`), but a non-ALLOW verdict calls `os.Exit(1)`
-  (`adapter/main.go:1235`), which skips deferred functions. The file stays in the
-  state directory (it is overwritten by the next execute and is not part of the
-  decision/approval/receipt snapshot). Pinned by the `execute without approval is
-  not ALLOW` subtest of `TestDeploymentBoundaryRealPolicyGates`; flip it when
-  fixed.
+* **G10. `rollback` words an unreadable receipt as "not executed".** `rollback`
+  treats any error reading `receipts/<id>.json` as `ROLLBACK_NOT_APPLICABLE`
+  ("has not been executed"), including a receipt that exists but cannot be
+  read, whereas `execute` now reports `RECEIPT_UNREADABLE`. Both fail closed;
+  only the message differs. Not changed.
