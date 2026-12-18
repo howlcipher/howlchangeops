@@ -297,39 +297,30 @@ func validateActionName(action string) error {
 	return nil
 }
 
-// writeTempProposal writes the proposal handed to HowlFrame. A failed write
-// fails the command before the policy runs, so stale contents are never
-// evaluated, and it only ever removes a file this call created. Policy for an
-// existing entry at the path: a stale regular file (for example left by an
-// earlier SIGKILL) is replaced; anything else (directory, symlink, device) is
-// refused and left untouched, and a symlink is never followed.
-func writeTempProposal(path string, data []byte) {
-	fail := func(err error) {
-		die("failed", "PROPOSAL_WRITE_FAILED", "Cannot write temporary proposal %s: %v", path, err)
-	}
-	if fi, err := os.Lstat(path); err == nil {
-		if !fi.Mode().IsRegular() {
-			fail(fmt.Errorf("path exists and is not a regular file (%s)", fi.Mode().Type()))
-		}
-		if err := os.Remove(path); err != nil {
-			fail(err)
-		}
-	} else if !os.IsNotExist(err) {
-		fail(err)
-	}
-	// O_EXCL also refuses to follow a symlink planted since the Lstat.
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+// writeTempProposal writes the proposal handed to HowlFrame to a uniquely named
+// file in dir (os.CreateTemp: created exclusively with mode 0600, never
+// following a link) and returns its path. Unique names mean concurrent runs
+// sharing a state directory cannot replace or delete each other's proposal
+// before HowlFrame reads it, and an entry already sitting at any other name is
+// never touched. If the file cannot be created or written, the command fails
+// before the policy runs and the partial file this call created is removed.
+// Callers pass the returned path to invokeHowlFrame and remove exactly that
+// path with removeTempProposal.
+func writeTempProposal(dir, pattern string, data []byte) string {
+	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {
-		fail(err)
+		die("failed", "PROPOSAL_WRITE_FAILED", "Cannot create temporary proposal in %s: %v", dir, err)
 	}
+	path := f.Name()
 	_, werr := f.Write(data)
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}
 	if werr != nil {
-		os.Remove(path) // created by this call
-		fail(werr)
+		removeTempProposal(path)
+		die("failed", "PROPOSAL_WRITE_FAILED", "Cannot write temporary proposal %s: %v", path, werr)
 	}
+	return path
 }
 
 // removeTempProposal removes a temporary proposal. A missing file is fine; any
@@ -919,9 +910,6 @@ func main() {
 			"rollback_release_candidate",
 		}
 
-		tmpProp := filepath.Join(baseDir, "tmp_plan.json")
-		defer removeTempProposal(tmpProp)
-
 		fmt.Printf("Plan for repository: %s (revision: %s)\n", repoID, ev.Revision[:7])
 		fmt.Printf("Evidence Identity: %s\n", rtEv.EvidenceDigest[:16])
 		if rtEv.EvidenceAge != "" {
@@ -932,9 +920,11 @@ func main() {
 		for _, act := range actions {
 			prop := Proposal{Action: act, Repo: repoID, Reason: "plan simulation"}
 			propData, _ := json.Marshal(prop)
-			writeTempProposal(tmpProp, propData)
+			tmpProp := writeTempProposal(baseDir, "tmp_plan-*.json", propData)
+			defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers the normal path
 
 			res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
+			removeTempProposal(tmpProp)
 			if err != nil {
 				fmt.Printf("%-30s ERROR — %v\n", act, err)
 				continue
@@ -981,9 +971,8 @@ func main() {
 			Confidence: 1.0,
 		}
 
-		tmpProp := filepath.Join(baseDir, "tmp_dogfood_proposal.json")
 		propData, _ := json.Marshal(prop)
-		writeTempProposal(tmpProp, propData)
+		tmpProp := writeTempProposal(baseDir, "tmp_dogfood_proposal-*.json", propData)
 		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
 
 		fmt.Println("4. Evaluating proposal through HowlFrame policy...")
@@ -1273,9 +1262,8 @@ func main() {
 		}
 
 		// Write proposal back to a temp file for HowlFrame
-		tmpProp := filepath.Join(baseDir, "tmp_proposal.json")
 		propData, _ := json.Marshal(dec.Proposal)
-		writeTempProposal(tmpProp, propData)
+		tmpProp := writeTempProposal(baseDir, "tmp_proposal-*.json", propData)
 		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
 		res, err := invokeHowlFrame(tmpProp, dec.Evidence, rtEv, repoCfg)
 		removeTempProposal(tmpProp) // explicit: die and os.Exit skip deferred calls (gap G9)
@@ -1515,12 +1503,11 @@ func main() {
 			Confidence: 1.0,
 		}
 
-		tmpProp := filepath.Join(baseDir, "tmp_rollback_proposal.json")
 		propData, _ := json.Marshal(rbProp)
 
 		// Gather evidence before creating the file: gatherEvidence can panic (gap G6).
 		ev, rtEv := gatherEvidence(dec.Proposal.Repo, repoCfg.Path, repoCfg, configDigest)
-		writeTempProposal(tmpProp, propData)
+		tmpProp := writeTempProposal(baseDir, "tmp_rollback_proposal-*.json", propData)
 		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
 		res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
 		removeTempProposal(tmpProp) // explicit: die and os.Exit skip deferred calls

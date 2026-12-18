@@ -124,7 +124,7 @@ and requires each to be one of the expected read-only calls.
 | --- | --- | --- |
 | Unknown decision refused (`DECISION_NOT_FOUND`) | `adapter/main.go:1153` | `TestDeploymentBoundaryExecuteRefusals/unknown_decision` |
 | Edited decision refused (`DECISION_MODIFIED`) | `adapter/main.go:1157-1159` | `.../modified_decision` |
-| Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); anything at the receipt path that is not a readable regular file (unreadable file, directory, symlink live or dangling) is refused too (`RECEIPT_UNREADABLE`) | `adapter/main.go:1166-1180` | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt`, `TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink`; shell replay scenario in `tests/adversarial_test.sh` |
+| Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); anything at the receipt path that is not a readable regular file (unreadable file, directory, symlink live or dangling) is refused too (`RECEIPT_UNREADABLE`) | `adapter/main.go:1166-1180` | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt`, `TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink`, `TestDeploymentBoundaryExecuteRefusesLiveReceiptSymlink`; shell replay scenario in `tests/adversarial_test.sh` |
 | Decision for a repo absent from the trusted config refused (`UNKNOWN_REPOSITORY`) | `adapter/main.go:1179-1182` | `.../repository_not_in_trusted_configuration` |
 | No usable approval key (as for `approve`): refused (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1188-1190` (`getApprovalKey`) | `.../approval_key_not_configured`, `.../approval_key_file_empty`, `.../approval_key_file_whitespace_only` |
 | Forged or edited approval refused (`APPROVAL_INVALID`) | `adapter/main.go:1197-1206` | `.../approval_signature_forged`, `.../approval_edited_after_signing`; shell scenarios 1 and 2 in `tests/adversarial_test.sh` |
@@ -181,35 +181,40 @@ elsewhere on this page predate these fixes and may be off by a few lines.
 
 * **G9. Denied or failed `execute` left `tmp_proposal.json` (fixed).**
   `os.Exit(1)` and `die` skip deferred functions, so the deferred removal never
-  ran. `execute`, `rollback` and `dogfood` now remove their temporary proposal
-  (`tmp_proposal.json`, `tmp_rollback_proposal.json`,
-  `tmp_dogfood_proposal.json`) immediately after the policy returns, before any
-  exit path, and also keep a deferred removal, which is what covers panics.
-  `rollback` additionally gathers evidence before creating its file (extra
-  protection, since `gatherEvidence` can panic, G6). `plan` uses the same
-  warning-reporting removal as a deferred call; its exit paths are outside the
-  file's lifetime. What is guaranteed: the file is removed on every normal
-  return and `die`/`os.Exit` path after the policy runs, and on a panic after it
-  is created. If the removal itself fails (other than "not found") a warning is
-  written to stderr and the command result is unchanged. Not guaranteed: a
-  SIGKILL, SIGINT, SIGTERM (there is no signal handler) or power loss between
-  creation and removal leaves the file. A stale regular file is replaced by the
-  next run of the same command, so it never blocks later commands. If the
-  temporary file cannot be written, the command fails with
-  `PROPOSAL_WRITE_FAILED` (status `failed`) before the policy runs. The write
-  creates the file exclusively (`O_EXCL`, so a symlink is never followed) and
-  removes only a file it created. If something other than a regular file is
-  already at the path (a directory, a symlink), the command refuses and leaves
-  it untouched. Tests: the `execute without approval is not ALLOW`
-  subtest of `TestDeploymentBoundaryRealPolicyGates` (asserts the file is
-  absent), `TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal` (execute
-  and rollback; the fake policy records that the proposal was present and
-  non-empty when it ran, and state is unchanged),
-  `TestDeploymentBoundaryRollbackPanicLeavesNoTempProposal` and
-  `TestDeploymentBoundaryProposalWriteFailureRefusesBeforePolicy` (directory and
-  symlink left untouched, stale file replaced) and
-  `TestTempProposalCleanupNeverDiscardsErrors` (source guard). `dogfood`
-  shares the code pattern but has no test of its own.
+  ran. In addition, the proposal handed to HowlFrame lived at a fixed name in
+  the shared state directory, so two concurrent runs could replace each other's
+  file before HowlFrame read it (one run acting on a verdict computed for the
+  other's proposal) and one run's cleanup could delete the other's file. Both
+  are fixed. `execute`, `rollback`, `dogfood` and `plan` now write the proposal
+  with `os.CreateTemp` to a unique name (`tmp_proposal-*.json`,
+  `tmp_rollback_proposal-*.json`, `tmp_dogfood_proposal-*.json`,
+  `tmp_plan-*.json`; created exclusively, mode 0600, no link following), pass
+  that exact path to HowlFrame and remove exactly that path right after the
+  policy returns (before any `die` or `os.Exit`), with a deferred removal that
+  covers panics. `rollback` also gathers evidence before creating its file
+  (extra protection, since `gatherEvidence` can panic, G6). What is guaranteed:
+  a run only ever removes the file it created, and that file is removed on
+  every normal, `die`/`os.Exit` and panic path after it is created. If the
+  removal fails (other than "not found") a warning is written to stderr and the
+  command result is unchanged. If the file cannot be created or written, the
+  command fails with `PROPOSAL_WRITE_FAILED` (status `failed`) before the policy
+  runs. Not guaranteed: a SIGKILL, SIGINT, SIGTERM (there is no signal handler)
+  or power loss between creation and removal leaves a uniquely named file in
+  the state directory; nothing reads or reuses it, and it is safe to delete.
+  Entries at the old fixed names (`tmp_proposal.json` and the others) are
+  neither read, replaced nor removed. Tests: the `execute without approval is
+  not ALLOW` subtest of `TestDeploymentBoundaryRealPolicyGates`,
+  `TestDeploymentBoundaryEvaluationErrorLeavesNoTempProposal` (the fake policy
+  logs the proposal's contents, and the test requires this command's action and
+  repo, so a stale or foreign file fails; state unchanged),
+  `TestDeploymentBoundaryTempProposalIgnoresOldFixedNames` (regular file,
+  directory and symlink planted at the old names survive untouched and are not
+  evaluated), `TestDeploymentBoundaryRollbackPanicLeavesNoTempProposal`,
+  `TestDeploymentBoundaryProposalWriteFailureRefusesBeforePolicy` (read-only
+  state directory; skipped as root) and `TestTempProposalCleanupNeverDiscardsErrors`
+  (source guard: the only `os.Remove` in `main.go` is inside
+  `removeTempProposal`). `dogfood` and `plan` share the helper but have no
+  test of their own.
 
 * **G3 (part). Unreadable receipt bypassed replay protection (fixed).** The
   guard was `if recData, err := os.ReadFile(receiptFile); err == nil`, so a
@@ -219,7 +224,9 @@ elsewhere on this page predate these fixes and may be off by a few lines.
   with `RECEIPT_UNREADABLE` (status `denied`) when anything exists at the
   receipt path that is not a readable regular file, before the policy runs.
   Tests: `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt` and
-  `TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink`. Deleting a
+  `TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink` and
+  `TestDeploymentBoundaryExecuteRefusesLiveReceiptSymlink` (a link to a valid
+  receipt is refused too, target unchanged). Deleting a
   receipt still permits re-execution, which remains the host-trust assumption
   under G3 below.
 
