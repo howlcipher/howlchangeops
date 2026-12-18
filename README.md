@@ -232,6 +232,9 @@ To prevent disruption to existing automated workflows, `changeops` is preserved 
 - **HowlChangeOps Adapter:** Maps logical IDs to true absolute paths, handles true process invocations securely.
 - **HowlFrame Policy:** Retains exclusive ownership over capabilities, validation requirements, and approvals.
 
+## Deployment boundary
+Supported deployment prerequisites, every documented refusal path with the test that proves it, and known gaps are in [docs/deployment_boundary.md](docs/deployment_boundary.md).
+
 ## Security limitations
 This V0.2 architecture bounds logical actions within a local operational domain utilizing the Host Go Adapter wrapper and HowlFrame's execution capabilities. Its shared-account HMAC records cooperative confirmation and integrity only; same-account agents can control signing material and local receipts. This does not implement independently authenticated approval or adversarial replay protection. Remote GitHub API ingestion provides TOCTOU protection.
 
