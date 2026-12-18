@@ -21,11 +21,11 @@ Task record: `verify_deployment_boundary`.
 | Git | `git` on `PATH`; validated repositories need a committed HEAD and a clean working tree | `adapter/main.go:538-545`, `TestValidationPublicMissingRepositoryFailsActionably` |
 | Python profile only | `python3` and `git` on `PATH`; trusted repository tests; no sandbox | `adapter/python_validation.go:96`, `TestPython*` |
 | GitHub (optional) | `gh` on `PATH` only when a repo has a `github.com` `origin`; remote evidence is skipped otherwise | `adapter/main.go:368-390` |
-| Configuration | A set `HOWLCHANGEOPS_CONFIG` (or `CHANGEOPS_CONFIG`) is used alone and disables every fallback (`adapter/interop.go:122-127`); otherwise JSON file found via `HOWLCHANGEOPS_CONFIG` / `CHANGEOPS_CONFIG`, then `$XDG_CONFIG_HOME/howlchangeops/howlchangeops-config.json`, then `config/` in the working directory. No configuration means `CONFIG_UNAVAILABLE` | `adapter/interop.go:121-137`, `adapter/main.go:784`, `TestConfigCandidatesPreferExplicitThenXDG`, `TestJSONEnvelopesWithoutConfiguration` |
+| Configuration | A set `HOWLCHANGEOPS_CONFIG` (or `CHANGEOPS_CONFIG`) is used alone and disables every fallback (`adapter/interop.go:122-127`); otherwise the first readable of `$XDG_CONFIG_HOME/howlchangeops/howlchangeops-config.json` (default `~/.config/howlchangeops/`), then `config/howlchangeops-config.json`, then `config/changeops-config.json` in the working directory. No configuration means `CONFIG_UNAVAILABLE` | `adapter/interop.go:121-137`, `adapter/main.go:784`, `TestConfigCandidatesPreferExplicitThenXDG`, `TestJSONEnvelopesWithoutConfiguration` |
 | Per-repo configuration | `path`, `allowed_branches`, `allowed_actions`, `validation_profile` (`go` or `python-stdlib`; anything else is refused) | `adapter/main.go:97-107`, `adapter/main.go:533`, `TestUnsupportedProfilePublicCommands` |
 | Credentials: approval key | A readable file named by `HOWLCHANGEOPS_APPROVAL_KEY_FILE` (or `CHANGEOPS_APPROVAL_KEY_FILE`), outside the repository. Without it `approve` and `execute` are refused | `adapter/main.go:300-313`, `adapter/main.go:1086`, `adapter/main.go:1188`, `TestDeploymentBoundaryApproveRefusals`, `TestDeploymentBoundaryExecuteRefusals` |
 | Credentials: GitHub | Whatever `gh` is already authenticated with; HowlChangeOps stores none | `adapter/main.go:361-366` |
-| State directory | `HOWLCHANGEOPS_BASE` (or `CHANGEOPS_BASE`), else an existing `.howlchangeops`, else an existing legacy `.changeops`, in the working directory (`adapter/main.go:229-236`). Holds decisions, approvals, receipts and history | `adapter/main.go:228-247` |
+| State directory | `HOWLCHANGEOPS_BASE` (or `CHANGEOPS_BASE`), else an existing `.howlchangeops`, else an existing legacy `.changeops`, in the working directory (`adapter/main.go:229-236`). On a fresh install the default `.howlchangeops` is created by `initDirs` (`adapter/main.go:221`, `:243-246`). Holds decisions, approvals, receipts and history | `adapter/main.go:228-247` |
 | Host trust | The binary, policy, configuration, key file and state directory must not be writable by the proposer. This is an assumption, not an enforced check | `docs/threat_model.md`, [Gaps](#gaps) G2, G3 |
 
 ## Refusal paths
@@ -54,13 +54,18 @@ Refusal tests snapshot the sha256 of every decision, approval and receipt plus
 the tag list before the command and require them byte-identical afterwards.
 Fixtures skip on Windows (POSIX `sh` fake scripts).
 
-Build isolation: the boundary tests build the CLI (and the real policy, via
-`howlframe build`) with `boundaryBuildEnv`: all `GIT_*` variables removed,
-`GOFLAGS=-buildvcs=false` (any inherited `GOFLAGS` is dropped), `GOPROXY=off`.
-`GOCACHE` and `GOMODCACHE` deliberately keep pointing at the caller's real
-caches (taken from `go env`), because a cold cache would be too heavy for the
-host, so builds read and write the shared Go build cache. The shared
-`buildChangeOpsBinary` helper used by other tests is unchanged.
+Isolation, stated exactly: fixture state, git repositories, `HOME`,
+`XDG_CONFIG_HOME`, configuration, keys and fake scripts all live under
+`t.TempDir()` (git subprocesses also get empty temporary `HOME` and
+`XDG_CONFIG_HOME`, so a global git ignore or config cannot apply). The only
+writes outside it are to the shared Go build cache and module cache, which is
+deliberate. The boundary tests build the CLI (and the real policy, via
+`howlframe build`) and run each fixture's `validate` with `boundaryBuildEnv`:
+all `GIT_*` variables removed, `GOFLAGS=-buildvcs=false` for builds (any
+inherited `GOFLAGS` is dropped), `GOPROXY=off`, and `GOCACHE` / `GOMODCACHE`
+pointing at the caller's real caches (read with `go env`, itself run with `GIT_*`
+and `GOFLAGS` removed), because a cold cache would be too heavy for the host.
+The shared `buildChangeOpsBinary` helper used by other tests is unchanged.
 Refusal tests record each tag as `refname objectname`, so a tag replaced under
 the same name is detected, and the stale-remote test logs every fake `gh` argv
 and requires each to be one of the expected read-only calls.
@@ -205,3 +210,11 @@ These are documented observations. None was changed as part of this task.
   adds a digest check to rollback makes it fail. Suggested follow-up fix, together
   with G1: add the digest check to rollback and reject empty or short revisions
   before slicing.
+* **G9. Denied real-policy `execute` leaves `tmp_proposal.json`.** `execute`
+  writes `<state>/tmp_proposal.json` and defers its removal
+  (`adapter/main.go:1210-1213`), but a non-ALLOW verdict calls `os.Exit(1)`
+  (`adapter/main.go:1235`), which skips deferred functions. The file stays in the
+  state directory (it is overwritten by the next execute and is not part of the
+  decision/approval/receipt snapshot). Pinned by the `execute without approval is
+  not ALLOW` subtest of `TestDeploymentBoundaryRealPolicyGates`; flip it when
+  fixed.

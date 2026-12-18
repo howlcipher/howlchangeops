@@ -4,8 +4,11 @@ package main
 //
 // Every test drives the real built CLI against an isolated fixture: a temporary
 // git repository, configuration, state directory, home directory and approval
-// key, all under t.TempDir(). No network, no real credentials, no path outside
-// the test temporary directory. HowlFrame is faked (a script that answers
+// key, all under t.TempDir(). No network and no real credentials. The only
+// writes outside the test temporary directory are to the shared Go build cache
+// and module cache (GOCACHE, GOMODCACHE), which are deliberately the caller's
+// real caches because a cold cache would be too heavy for the host; every
+// subprocess runs with GIT_* removed and GOPROXY=off. HowlFrame is faked (a script that answers
 // --version and records any `run`) for refusals that must happen before the
 // policy runs, and the real compiled policy is used for the policy gates.
 // docs/deployment_boundary.md maps each documented refusal to these tests.
@@ -69,7 +72,10 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 	full := append([]string{"-c", "user.name=Test User", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)
 	cmd := exec.Command("git", full...)
 	cmd.Dir = dir
-	cmd.Env = cleanEnv(filepath.Dir(dir))
+	// HOME and XDG_CONFIG_HOME point at empty temp dirs so a global
+	// $XDG_CONFIG_HOME/git/ignore or ~/.gitconfig cannot affect the fixture.
+	h := t.TempDir()
+	cmd.Env = append(cleanEnv(filepath.Dir(dir)), "HOME="+h, "XDG_CONFIG_HOME="+filepath.Join(h, ".config"))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v: %s", args, err, out)
@@ -168,7 +174,7 @@ func (f *boundaryFixture) env() []string {
 		"HOWLCHANGEOPS_CONFIG="+f.cfg,
 		"HOWLCHANGEOPS_BASE="+f.state,
 		"HOWLFRAME_BIN="+f.hfBin,
-		"GOCACHE="+filepath.Join(f.home, "gocache"),
+		"GOCACHE="+goEnvValue(f.t, "GOCACHE"), "GOMODCACHE="+goEnvValue(f.t, "GOMODCACHE"),
 		"GOPROXY=off", "GOTOOLCHAIN=local", "GOFLAGS=",
 	)
 	if f.hasKey {
@@ -374,13 +380,6 @@ func (f *boundaryFixture) putApproval(dec Decision, pre func(a *Approval, now ti
 // writes the shared Go build cache but nothing else outside the test directory.
 func boundaryBuildEnv(t *testing.T) []string {
 	t.Helper()
-	goEnv := func(name string) string {
-		out, err := exec.Command("go", "env", name).Output()
-		if err != nil {
-			t.Fatalf("go env %s: %v", name, err)
-		}
-		return strings.TrimSpace(string(out))
-	}
 	var env []string
 	for _, kv := range os.Environ() {
 		name := strings.SplitN(kv, "=", 2)[0]
@@ -389,7 +388,25 @@ func boundaryBuildEnv(t *testing.T) []string {
 		}
 		env = append(env, kv)
 	}
-	return append(env, "GOFLAGS=-buildvcs=false", "GOPROXY=off", "GOCACHE="+goEnv("GOCACHE"), "GOMODCACHE="+goEnv("GOMODCACHE"))
+	return append(env, "GOFLAGS=-buildvcs=false", "GOPROXY=off", "GOCACHE="+goEnvValue(t, "GOCACHE"), "GOMODCACHE="+goEnvValue(t, "GOMODCACHE"))
+}
+
+// goEnvValue asks go (run with GIT_* and GOFLAGS removed) for a path setting.
+func goEnvValue(t *testing.T, name string) string {
+	t.Helper()
+	cmd := exec.Command("go", "env", name)
+	for _, kv := range os.Environ() {
+		n := strings.SplitN(kv, "=", 2)[0]
+		if strings.HasPrefix(n, "GIT_") || n == "GOFLAGS" {
+			continue
+		}
+		cmd.Env = append(cmd.Env, kv)
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go env %s: %v", name, err)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // buildBoundaryBinary builds the CLI for the boundary tests with
@@ -557,38 +574,44 @@ func TestDeploymentBoundaryExecuteRefusals(t *testing.T) {
 
 func TestDeploymentBoundaryEvaluateInputRefusals(t *testing.T) {
 	bin := buildFakePolicyBinary(t)
-	// Even a repository id that the trusted configuration happens to map must
-	// be refused when it is not a plain identifier (path traversal).
-	f := newBoundaryFixture(t, bin, "", func(c *Config) {
-		for _, id := range []string{"../testrepo", "a/b", "bad name"} {
-			c.Repos[id] = c.Repos["testrepo"]
-		}
-	})
-	propose := func(name, action, repo string) string {
-		path := filepath.Join(f.work, name+".json")
+	// Each subtest owns its fixture so failures are reported against it. Even a
+	// repository id that the trusted configuration happens to map must be
+	// refused when it is not a plain identifier (path traversal).
+	mk := func(t *testing.T) *boundaryFixture {
+		return newBoundaryFixture(t, bin, "", func(c *Config) {
+			for _, id := range []string{"../testrepo", "a/b", "bad name"} {
+				c.Repos[id] = c.Repos["testrepo"]
+			}
+		})
+	}
+	propose := func(t *testing.T, f *boundaryFixture, action, repo string) string {
+		path := filepath.Join(f.work, "proposal.json")
 		data, _ := json.Marshal(map[string]any{"action": action, "repo": repo, "reason": "fixture"})
 		if err := os.WriteFile(path, data, 0644); err != nil {
 			t.Fatal(err)
 		}
 		return path
 	}
-	for i, action := range []string{"create_release_candidate; rm -rf /", "a|b", "$(id)", "`id`", "two words", ""} {
+	for _, action := range []string{"create_release_candidate; rm -rf /", "a|b", "$(id)", "`id`", "two words", ""} {
 		action := action
 		t.Run("invalid action "+action, func(t *testing.T) {
-			res, exit := f.run("evaluate", propose("action"+string(rune('a'+i)), action, "testrepo"))
+			f := mk(t)
+			res, exit := f.run("evaluate", propose(t, f, action, "testrepo"))
 			f.expectRefusal(res, exit, "denied", "INVALID_ACTION")
 			f.assertNoSideEffects()
 		})
 	}
-	for i, repo := range []string{"../testrepo", "a/b", `a\b`, "", "not_configured", "bad name"} {
+	for _, repo := range []string{"../testrepo", "a/b", `a\b`, "", "not_configured", "bad name"} {
 		repo := repo
 		t.Run("invalid repo "+repo, func(t *testing.T) {
-			res, exit := f.run("evaluate", propose("repo"+string(rune('a'+i)), "create_release_candidate", repo))
+			f := mk(t)
+			res, exit := f.run("evaluate", propose(t, f, "create_release_candidate", repo))
 			f.expectRefusal(res, exit, "failed", "UNKNOWN_REPOSITORY")
 			f.assertNoSideEffects()
 		})
 	}
 	t.Run("unparsable proposal", func(t *testing.T) {
+		f := mk(t)
 		path := filepath.Join(f.work, "garbage.json")
 		if err := os.WriteFile(path, []byte("{not json"), 0644); err != nil {
 			t.Fatal(err)
@@ -604,10 +627,10 @@ func TestDeploymentBoundaryRollbackRefusals(t *testing.T) {
 	putReceipt := func(f *boundaryFixture, id, body string) {
 		dir := filepath.Join(f.state, "receipts")
 		if err := os.MkdirAll(dir, 0755); err != nil {
-			t.Fatal(err)
+			f.t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(dir, id+".json"), []byte(body), 0644); err != nil {
-			t.Fatal(err)
+			f.t.Fatal(err)
 		}
 	}
 	// Every rollback fixture holds an unrelated tag that must survive refusal.
@@ -721,13 +744,22 @@ func TestDeploymentBoundaryAuthoritySignRefusals(t *testing.T) {
 		t.Fatalf("refused signing wrote an envelope: %v", err)
 	}
 	res, code = run("sign", filepath.Join(dir, "no-request.json"), missingKey, "key-1", "--yes")
-	if code != 1 || res.Error == nil || res.Error.Code != "READ_FAILED" {
+	if code != 1 || res.Status != "failed" || res.Error == nil || res.Error.Code != "READ_FAILED" {
 		t.Fatalf("sign with unreadable request: exit %d %+v", code, res)
+	}
+	if _, err := os.Stat(envelope); !os.IsNotExist(err) {
+		t.Fatalf("refused signing wrote an envelope: %v", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Fatalf("refused signing left files in the fixture: %v", entries)
 	}
 }
 
 func realHowlFrame(t *testing.T) string {
 	t.Helper()
+	if p := os.Getenv("HOWLFRAME_BIN"); p != "" { // same precedence as getHowlFrameBin
+		return p
+	}
 	if p, err := exec.LookPath("howlframe"); err == nil {
 		return p
 	}
@@ -737,7 +769,7 @@ func realHowlFrame(t *testing.T) string {
 			return p
 		}
 	}
-	t.Fatal("howlframe not found on PATH or in ~/.local/bin (required by CI and by TestHowlFrameCompatibility_CurrentBinary)")
+	t.Fatal("howlframe not found via HOWLFRAME_BIN, PATH or ~/.local/bin (required by CI and by TestHowlFrameCompatibility_CurrentBinary)")
 	return ""
 }
 
@@ -850,6 +882,11 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 		res, exit := f.run("execute", id)
 		f.expectRefusal(res, exit, "awaiting_human", "DENIED")
 		f.assertNoSideEffects()
+		// Gap G9, flip when fixed: the denial os.Exit(1)s past the deferred
+		// cleanup, leaving the temporary proposal in the state directory.
+		if _, err := os.Stat(filepath.Join(f.state, "tmp_proposal.json")); err != nil {
+			t.Fatalf("gap fixed? tmp_proposal.json no longer left behind: %v", err)
+		}
 	})
 	t.Run("stale local evidence after approval", func(t *testing.T) {
 		f := prepare(t, nil)
@@ -918,7 +955,7 @@ func TestDeploymentBoundaryRealPolicyGates(t *testing.T) {
 	})
 }
 
-// Gap G3b (docs/deployment_boundary.md): replay protection in the legacy path
+// Gap G3 (docs/deployment_boundary.md), flip when fixed: replay protection in the legacy path
 // only fires when the receipt file can be read. A receipt that exists but is
 // unreadable (here: a directory) is skipped, and execution proceeds to the
 // policy. This test PINS THE CURRENT, UNDESIRABLE BEHAVIOR; if the gap is
@@ -943,9 +980,10 @@ func TestDeploymentBoundaryGapUnreadableReceiptBypassesReplayCheck(t *testing.T)
 	}
 }
 
-// Gap G8: rollback does not verify the decision digest, so an edited decision
-// is accepted and its Evidence.Revision selects the tag to target. This PINS
-// THE CURRENT BEHAVIOR: an edited decision still reaches the tag lookup.
+// Gap G8 (docs/deployment_boundary.md), flip when fixed: rollback does not
+// verify the decision digest, so an edited decision is accepted and its
+// Evidence.Revision selects the tag checked. This PINS THE CURRENT BEHAVIOR; when
+// the gap is fixed, expect DECISION_MODIFIED instead.
 func TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest(t *testing.T) {
 	bin := buildFakePolicyBinary(t)
 	f := newBoundaryFixture(t, bin, "", nil)
@@ -967,7 +1005,9 @@ func TestDeploymentBoundaryGapRollbackIgnoresDecisionDigest(t *testing.T) {
 	if exit != 1 || res.Error == nil || res.Error.Code == "DECISION_MODIFIED" {
 		t.Fatalf("gap fixed? digest now verified: exit %d %+v", exit, res)
 	}
-	expectMessage(t, res, "does not exist") // reached the tag lookup with the edited decision
+	// The refusal names the tag derived from the EDITED revision, proving the
+	// unverified decision selected it.
+	expectMessage(t, res, "rc-"+strings.Repeat("c", 7))
 }
 
 // A caller's git repository overrides must not leak into the fixtures, and the
