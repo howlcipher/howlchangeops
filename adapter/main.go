@@ -387,15 +387,16 @@ func writeReceiptNoFollow(path string, data []byte) error {
 	}
 	tmpPath := tmp.Name()
 	defer removeTemp("receipt", tmpPath)
-	_, werr := tmp.Write(data)
+	// Set the mode on the open file, so nothing but the final link(2) acts by pathname.
+	werr := tmp.Chmod(0644)
+	if werr == nil {
+		_, werr = tmp.Write(data)
+	}
 	if cerr := tmp.Close(); werr == nil {
 		werr = cerr
 	}
 	if werr != nil {
 		return werr
-	}
-	if err := os.Chmod(tmpPath, 0644); err != nil {
-		return err
 	}
 	return os.Link(tmpPath, path)
 }
@@ -1474,7 +1475,7 @@ func main() {
 		recData, _ := json.MarshalIndent(receipt, "", "  ")
 		receiptErr := writeReceiptNoFollow(filepath.Join(receiptsDir, decID+".json"), recData)
 
-		appendAudit(map[string]interface{}{
+		auditEntry := map[string]interface{}{
 			"event":                   "execute",
 			"authorization_guarantee": "cooperative_confirmation_only",
 			"decision_id":             decID,
@@ -1483,8 +1484,11 @@ func main() {
 			"verification":            verStatus,
 			"rollback_status":         rollbackStatus,
 			"error":                   errMsg,
-			"receipt_error":           fmt.Sprint(receiptErr),
-		})
+		}
+		if receiptErr != nil {
+			auditEntry["receipt_error"] = receiptErr.Error()
+		}
+		appendAudit(auditEntry)
 
 		execData := map[string]any{
 			"authorization_guarantee": "cooperative_confirmation_only",
@@ -1499,7 +1503,20 @@ func main() {
 		}
 		if receiptErr != nil {
 			// The action has run but no receipt could be recorded; say so loudly.
-			writeResult("failed", execData, "RECEIPT_WRITE_FAILED", fmt.Sprintf("action executed but the receipt could not be written: %v", receiptErr))
+			msg := fmt.Sprintf("action executed but the receipt could not be written: %v", receiptErr)
+			if errMsg != "" {
+				msg += fmt.Sprintf(" (the action also reported: %s)", errMsg)
+			}
+			if !jsonOut {
+				// Text mode has no result envelope, so say it plainly on stderr.
+				fmt.Fprintf(os.Stderr, "RECEIPT_WRITE_FAILED: the action %s ran on %s (verification: %s) but NO RECEIPT WAS WRITTEN.\n", dec.Proposal.Action, dec.Proposal.Repo, verStatus)
+				fmt.Fprintf(os.Stderr, "Reason: %v\n", receiptErr)
+				if errMsg != "" {
+					fmt.Fprintf(os.Stderr, "The action also reported: %s\n", errMsg)
+				}
+				fmt.Fprintf(os.Stderr, "No receipt was written, so replay protection is lost for decision %s. Do not re-run it blindly: check the repository state, remove whatever is at %s, then record the outcome by hand.\n", decID, filepath.Join(receiptsDir, decID+".json"))
+			}
+			writeResult("failed", execData, "RECEIPT_WRITE_FAILED", msg)
 			os.Exit(1)
 		}
 		if !success {

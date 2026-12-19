@@ -237,9 +237,14 @@ elsewhere on this page predate these fixes and may be off by a few lines.
     temporary file in the receipts directory and hard-links it to the final
     name. `link(2)` fails for any existing entry (including a symlink, live or
     dangling), so nothing is written through a link and an existing receipt is
-    never overwritten; the temporary name is always removed. If the action ran
+    never overwritten; the temporary name is always removed, and the file's mode
+    is set on the open file rather than by pathname. If the action ran
     but the receipt cannot be written, `execute` exits 1 with status `failed`
-    and code `RECEIPT_WRITE_FAILED`, and the audit entry records the error.
+    and code `RECEIPT_WRITE_FAILED`, and the audit entry records the error (successful audit entries carry no
+    `receipt_error` field). In text mode, where there is no result envelope,
+    a diagnostic on stderr says what ran, how it verified, that no receipt was
+    written, why, and not to re-run it blindly; the reply also includes the
+    action's own error when it failed too.
     A prior receipt never needs replacing: `execute` refuses every existing
     receipt, whatever its verdict, with `ALREADY_EXECUTED`.
   Tests: `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt` (directory),
@@ -269,8 +274,8 @@ These are documented observations that remain open.
   assumptions; no code enforces them. (The narrower bypass, a receipt that
   exists but cannot be read, is closed; see Closed gaps.)
 * **G4. `executeModelB` is unreachable.** `adapter/authority.go:361` is called
-  only from `adapter/main.go:1162`, which the `model_b` gate at
-  `adapter/main.go:793-799` pre-empts. This matches the documented unconditional
+  only from `adapter/main.go:1265-1266`, which the `model_b` gate at
+  `adapter/main.go:902-907` pre-empts. This matches the documented unconditional
   refusal, but the function is dead code with no test; a future change that
   removes the gate would expose it. `TestModelBUnavailableFailsClosedBeforeLegacyPaths`
   is the only guard.

@@ -1137,20 +1137,21 @@ func TestReadExistingReceiptFailsClosedAfterObservation(t *testing.T) {
 	}
 }
 
-// The receipt is written without following or replacing anything at its path
-// (gap G3). A fake policy that returns ALLOW plants a symlink at the receipt
-// path after the replay check but before the write; the action then runs, the
-// write refuses, and the link target is untouched.
-func TestDeploymentBoundaryReceiptWriteDoesNotFollowPlantedLink(t *testing.T) {
+// plantedLinkFixture returns a fixture whose fake policy returns ALLOW and plants
+// a symlink at the receipt path after the replay check but before the receipt
+// write, with the git identity the action needs to create its annotated tag.
+func plantedLinkFixture(t *testing.T) (f *boundaryFixture, dec Decision, receipts, target string) {
+	t.Helper()
 	bin := buildFakePolicyBinary(t)
-	f := newBoundaryFixture(t, bin, "", nil)
-	dec := f.writeDecision("decision-planted-link", "create_release_candidate", "testrepo")
+	f = newBoundaryFixture(t, bin, "", nil)
+	dec = f.writeDecision("decision-planted-link", "create_release_candidate", "testrepo")
 	f.putApproval(dec, nil, nil)
-	receipts := filepath.Join(f.state, "receipts")
+	f.extra = []string{"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=t@example.com"}
+	receipts = filepath.Join(f.state, "receipts")
 	if err := os.MkdirAll(receipts, 0755); err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(f.root, "victim-receipt.json")
+	target = filepath.Join(f.root, "victim-receipt.json")
 	if err := os.WriteFile(target, []byte("victim"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -1158,8 +1159,24 @@ func TestDeploymentBoundaryReceiptWriteDoesNotFollowPlantedLink(t *testing.T) {
 	if err := os.WriteFile(f.hfBin, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
+	return
+}
+
+// The receipt is written without following or replacing anything at its path
+// (gap G3). The action runs and verifies, the write refuses, and the link target
+// is untouched.
+func TestDeploymentBoundaryReceiptWriteDoesNotFollowPlantedLink(t *testing.T) {
+	f, dec, receipts, target := plantedLinkFixture(t)
 	res, exit := f.run("execute", dec.ID)
 	f.expectRefusal(res, exit, "failed", "RECEIPT_WRITE_FAILED")
+	// The action itself succeeded before the receipt failure.
+	if res.Data["verification"] != "PASS" {
+		t.Fatalf("action did not verify before the receipt failure: %+v", res.Data)
+	}
+	rev := gitIn(t, f.repo, "rev-parse", "HEAD")
+	if tags := gitIn(t, f.repo, "tag", "-l", "howlchangeops/rc-"+rev[:7]); tags == "" {
+		t.Fatal("expected release candidate tag was not created")
+	}
 	if b, err := os.ReadFile(target); err != nil || string(b) != "victim" {
 		t.Fatalf("link target was written through: %q %v", b, err)
 	}
@@ -1169,6 +1186,22 @@ func TestDeploymentBoundaryReceiptWriteDoesNotFollowPlantedLink(t *testing.T) {
 	for _, e := range mustReadDir(t, receipts) {
 		if strings.HasPrefix(e, ".receipt-") {
 			t.Fatalf("temporary receipt left behind: %s", e)
+		}
+	}
+}
+
+// In text (non-JSON) mode a RECEIPT_WRITE_FAILED must not be silent: an
+// operator needs to know the action ran, how it verified, that no receipt was
+// recorded (replay protection is lost for this decision) and what to do.
+func TestDeploymentBoundaryReceiptWriteFailureIsLoudInTextMode(t *testing.T) {
+	f, dec, _, _ := plantedLinkFixture(t)
+	out, exit := f.runText("execute", dec.ID)
+	if exit != 1 {
+		t.Fatalf("exit = %d, want 1\n%s", exit, out)
+	}
+	for _, want := range []string{"RECEIPT_WRITE_FAILED", "create_release_candidate", "verification: PASS", "No receipt was written", "replay protection", "Do not re-run"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("text output lacks %q:\n%s", want, out)
 		}
 	}
 }
@@ -1519,6 +1552,9 @@ func TestTempProposalCleanupNeverDiscardsErrors(t *testing.T) {
 			}
 			off = pos + len(name)
 		}
+	}
+	if strings.Contains(text, "os.Chmod(") {
+		t.Errorf("main.go chmods a path by name; set the mode on the open file (File.Chmod) so only link(2) acts by pathname")
 	}
 	if n := strings.Count(text, "removeTempProposal(") - strings.Count(text, "func removeTempProposal("); n != 2 {
 		t.Errorf("removeTempProposal has %d call sites, want 2 (writeTempProposal partial-file cleanup and the single defer in runWithTempProposal)", n)
