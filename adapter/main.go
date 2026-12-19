@@ -2,9 +2,13 @@ package main
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -304,8 +308,7 @@ func validateActionName(action string) error {
 // before HowlFrame reads it, and an entry already sitting at any other name is
 // never touched. If the file cannot be created or written, the command fails
 // before the policy runs and the partial file this call created is removed.
-// Callers pass the returned path to invokeHowlFrame and remove exactly that
-// path with removeTempProposal.
+// Use it through runWithTempProposal, which owns the single removal.
 func writeTempProposal(dir, pattern string, data []byte) string {
 	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {
@@ -323,12 +326,139 @@ func writeTempProposal(dir, pattern string, data []byte) string {
 	return path
 }
 
+// removeTempFile is os.Remove; tests replace it to count removals.
+var removeTempFile = os.Remove
+
 // removeTempProposal removes a temporary proposal. A missing file is fine; any
 // other failure is reported on stderr and does not change the command result.
-func removeTempProposal(path string) {
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		fmt.Fprintf(os.Stderr, "warning: cannot remove temporary proposal %s: %v\n", path, err)
+// Its call sites are runWithTempProposal (the single deferred removal of a
+// proposal) and writeTempProposal (cleanup of a partial file, before any path
+// is returned).
+func removeTempProposal(path string) { removeTemp("proposal", path) }
+
+// removeTemp is the one place a temporary file is removed: a missing file is
+// fine, any other failure is a warning on stderr.
+func removeTemp(kind, path string) {
+	if err := removeTempFile(path); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "warning: cannot remove temporary %s %s: %v\n", kind, path, err)
 	}
+}
+
+// runWithTempProposal writes the proposal to a unique temporary file, runs
+// evaluate with its path and removes that file exactly once, by a single defer.
+// The defer runs on a normal return and on a panic, and it runs before the
+// caller sees the result, so callers can die or os.Exit afterwards without
+// leaving the file behind. There is deliberately no second removal by pathname:
+// after the first, another process could own a file at that name.
+func runWithTempProposal(dir, pattern string, data []byte, evaluate func(path string) (map[string]interface{}, error)) (map[string]interface{}, error) {
+	path := writeTempProposal(dir, pattern, data)
+	defer removeTempProposal(path)
+	return evaluate(path)
+}
+
+// describeReceiptFailure explains a failed receipt write. The two cases differ
+// in whether replay protection still holds, and the advice must not tell an
+// operator to delete an entry that is the thing protecting against replay.
+func describeReceiptFailure(err error, decID, receiptPath string) (headline, advice string) {
+	switch {
+	case errors.Is(err, fs.ErrExist):
+		return "An entry already exists at the receipt path, so replay protection remains in force.",
+			fmt.Sprintf("Inspect and reconcile the existing entry at %s. Do NOT remove it: it is what blocks a replay of decision %s. If another execute of the same decision ran concurrently, the action may have run twice; check the repository state.", receiptPath, decID)
+	case errors.Is(err, errReceiptNotOurs):
+		return "The entry published at the receipt path is not the file this run wrote, so replay protection remains in force but its contents are untrusted.",
+			fmt.Sprintf("Inspect the entry at %s and do not delete it blindly. Check the repository state to see whether the action ran more than once.", receiptPath)
+	default:
+		return "NO RECEIPT WAS WRITTEN, so replay protection is lost for this decision.",
+			fmt.Sprintf("Do not re-run decision %s blindly: check the repository state, fix the cause above (permissions or space in the receipts directory), then record the outcome by hand. Do not delete other entries in the receipts directory.", decID)
+	}
+}
+
+// readExistingReceipt reports whether an entry exists at path and, if it is a
+// readable regular file, its contents. Lstat decides existence: if it observes
+// anything (file, directory, symlink live or dangling), any later failure,
+// including "not exist" because the entry vanished in between, is an error and
+// exists stays true. Only an initial Lstat of not-exist means no receipt. Callers
+// treat (exists, err != nil) as RECEIPT_UNREADABLE (gap G3).
+func readExistingReceipt(path string, readFile func(string) ([]byte, error)) (data []byte, exists bool, err error) {
+	fi, lerr := os.Lstat(path)
+	if lerr != nil {
+		if os.IsNotExist(lerr) {
+			return nil, false, nil
+		}
+		return nil, true, lerr
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, true, fmt.Errorf("not a regular file (%s)", fi.Mode().Type())
+	}
+	data, rerr := readFile(path)
+	if rerr != nil {
+		return nil, true, rerr
+	}
+	return data, true, nil
+}
+
+// errReceiptNotOurs reports that the entry published at the receipt path is not
+// the file writeReceiptNoFollow wrote (its temporary name was replaced between
+// close and link). The published entry is left alone: it cannot be proven ours.
+var errReceiptNotOurs = errors.New("the entry published at the receipt path is not the file that was written")
+
+// beforeReceiptLink is a test seam called with the temporary path just before
+// it is linked into place.
+var beforeReceiptLink = func(tmpPath string) {}
+
+// writeReceiptNoFollow creates the receipt at path without following or
+// replacing anything already there: the data goes to an exclusively created
+// temporary file (O_EXCL, mode 0644 subject to the umask, like os.WriteFile) in
+// the same directory, which is then hard-linked to path. link(2) fails with
+// EEXIST for any existing entry, including a symlink (live or dangling), so a
+// link planted at path is never written through and an existing receipt is never
+// overwritten (errors.Is(err, fs.ErrExist) then tells the caller an entry
+// already exists). The descriptor stays open across the link, and afterwards
+// the entry at path must be a regular file that is the same file as the
+// descriptor; otherwise errReceiptNotOurs is returned and nothing is deleted.
+// The temporary name is always removed.
+func writeReceiptNoFollow(path string, data []byte) error {
+	var tmp *os.File
+	var tmpPath string
+	for i := 0; ; i++ {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return err
+		}
+		tmpPath = filepath.Join(filepath.Dir(path), ".receipt-"+hex.EncodeToString(rnd[:])+".tmp")
+		f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			tmp = f
+			break
+		}
+		if !errors.Is(err, fs.ErrExist) || i >= 10 {
+			return err
+		}
+	}
+	defer removeTemp("receipt", tmpPath)
+	closed := false
+	defer func() {
+		if !closed {
+			tmp.Close()
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	want, err := tmp.Stat()
+	if err != nil {
+		return err
+	}
+	beforeReceiptLink(tmpPath)
+	if err := os.Link(tmpPath, path); err != nil {
+		return err
+	}
+	got, err := os.Lstat(path)
+	if err != nil || !got.Mode().IsRegular() || !os.SameFile(want, got) {
+		return errReceiptNotOurs
+	}
+	closed = true
+	return tmp.Close()
 }
 
 func getApprovalKey() []byte {
@@ -920,11 +1050,9 @@ func main() {
 		for _, act := range actions {
 			prop := Proposal{Action: act, Repo: repoID, Reason: "plan simulation"}
 			propData, _ := json.Marshal(prop)
-			tmpProp := writeTempProposal(baseDir, "tmp_plan-*.json", propData)
-			defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers the normal path
-
-			res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
-			removeTempProposal(tmpProp)
+			res, err := runWithTempProposal(baseDir, "tmp_plan-*.json", propData, func(path string) (map[string]interface{}, error) {
+				return invokeHowlFrame(path, ev, rtEv, repoCfg)
+			})
 			if err != nil {
 				fmt.Printf("%-30s ERROR — %v\n", act, err)
 				continue
@@ -972,12 +1100,10 @@ func main() {
 		}
 
 		propData, _ := json.Marshal(prop)
-		tmpProp := writeTempProposal(baseDir, "tmp_dogfood_proposal-*.json", propData)
-		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
-
 		fmt.Println("4. Evaluating proposal through HowlFrame policy...")
-		res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
-		removeTempProposal(tmpProp) // explicit: die and os.Exit skip deferred calls
+		res, err := runWithTempProposal(baseDir, "tmp_dogfood_proposal-*.json", propData, func(path string) (map[string]interface{}, error) {
+			return invokeHowlFrame(path, ev, rtEv, repoCfg)
+		})
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Evaluation error: %v", err)
 		}
@@ -1204,23 +1330,14 @@ func main() {
 
 		// Replay protection - check existing receipts
 		receiptFile := filepath.Join(receiptsDir, decID+".json")
-		// Lstat, not Stat: any entry at the path (file, directory, or a symlink,
-		// live or dangling) that is not a readable regular file fails closed (gap
-		// G3). A dangling symlink would otherwise look absent and the later
-		// receipt write would follow it.
-		var prevData []byte
-		var recErr error
-		if fi, lerr := os.Lstat(receiptFile); lerr != nil {
-			recErr = lerr
-		} else if !fi.Mode().IsRegular() {
-			die("denied", "RECEIPT_UNREADABLE", "DENIED: Receipt for decision %s exists but is not a regular file (%s)", decID, fi.Mode().Type())
-		} else {
-			prevData, recErr = os.ReadFile(receiptFile)
-		}
-		if recErr != nil && !os.IsNotExist(recErr) {
+		// Lstat decides existence (see readExistingReceipt): anything observed at
+		// the path that cannot then be read as a regular file, including an entry
+		// that vanished in between, fails closed (gap G3).
+		prevData, receiptExists, recErr := readExistingReceipt(receiptFile, os.ReadFile)
+		if recErr != nil {
 			die("denied", "RECEIPT_UNREADABLE", "DENIED: Receipt for decision %s exists but cannot be read: %v", decID, recErr)
 		}
-		if recErr == nil {
+		if receiptExists {
 			var prevRec ExecutionReceipt
 			if json.Unmarshal(prevData, &prevRec) == nil {
 				if prevRec.Verification == "PASS" {
@@ -1263,10 +1380,9 @@ func main() {
 
 		// Write proposal back to a temp file for HowlFrame
 		propData, _ := json.Marshal(dec.Proposal)
-		tmpProp := writeTempProposal(baseDir, "tmp_proposal-*.json", propData)
-		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
-		res, err := invokeHowlFrame(tmpProp, dec.Evidence, rtEv, repoCfg)
-		removeTempProposal(tmpProp) // explicit: die and os.Exit skip deferred calls (gap G9)
+		res, err := runWithTempProposal(baseDir, "tmp_proposal-*.json", propData, func(path string) (map[string]interface{}, error) {
+			return invokeHowlFrame(path, dec.Evidence, rtEv, repoCfg)
+		})
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Execution evaluation error: %v", err)
 		}
@@ -1417,9 +1533,9 @@ func main() {
 			ErrorMessage:           errMsg,
 		}
 		recData, _ := json.MarshalIndent(receipt, "", "  ")
-		os.WriteFile(filepath.Join(receiptsDir, decID+".json"), recData, 0644)
+		receiptErr := writeReceiptNoFollow(filepath.Join(receiptsDir, decID+".json"), recData)
 
-		appendAudit(map[string]interface{}{
+		auditEntry := map[string]interface{}{
 			"event":                   "execute",
 			"authorization_guarantee": "cooperative_confirmation_only",
 			"decision_id":             decID,
@@ -1428,7 +1544,11 @@ func main() {
 			"verification":            verStatus,
 			"rollback_status":         rollbackStatus,
 			"error":                   errMsg,
-		})
+		}
+		if receiptErr != nil {
+			auditEntry["receipt_error"] = receiptErr.Error()
+		}
+		appendAudit(auditEntry)
 
 		execData := map[string]any{
 			"authorization_guarantee": "cooperative_confirmation_only",
@@ -1440,6 +1560,27 @@ func main() {
 			"verification":            verStatus,
 			"rollback_status":         rollbackStatus,
 			"receipt_schema":          receipt.Schema,
+		}
+		if receiptErr != nil {
+			// The action has run but no receipt could be recorded; say so loudly,
+			// and say accurately whether replay protection still holds.
+			receiptPath := filepath.Join(receiptsDir, decID+".json")
+			headline, advice := describeReceiptFailure(receiptErr, decID, receiptPath)
+			msg := fmt.Sprintf("action executed but the receipt could not be written: %v. %s %s", receiptErr, headline, advice)
+			if errMsg != "" {
+				msg += fmt.Sprintf(" (the action also reported: %s)", errMsg)
+			}
+			if !jsonOut {
+				// Text mode has no result envelope, so say it plainly on stderr.
+				fmt.Fprintf(os.Stderr, "RECEIPT_WRITE_FAILED: the action %s ran on %s (verification: %s). %s\n", dec.Proposal.Action, dec.Proposal.Repo, verStatus, headline)
+				fmt.Fprintf(os.Stderr, "Reason: %v\n", receiptErr)
+				if errMsg != "" {
+					fmt.Fprintf(os.Stderr, "The action also reported: %s\n", errMsg)
+				}
+				fmt.Fprintf(os.Stderr, "%s\n", advice)
+			}
+			writeResult("failed", execData, "RECEIPT_WRITE_FAILED", msg)
+			os.Exit(1)
 		}
 		if !success {
 			writeResult("failed", execData, "EXECUTION_FAILED", errMsg)
@@ -1507,10 +1648,9 @@ func main() {
 
 		// Gather evidence before creating the file: gatherEvidence can panic (gap G6).
 		ev, rtEv := gatherEvidence(dec.Proposal.Repo, repoCfg.Path, repoCfg, configDigest)
-		tmpProp := writeTempProposal(baseDir, "tmp_rollback_proposal-*.json", propData)
-		defer removeTempProposal(tmpProp) // covers panics; the explicit call below covers die and os.Exit
-		res, err := invokeHowlFrame(tmpProp, ev, rtEv, repoCfg)
-		removeTempProposal(tmpProp) // explicit: die and os.Exit skip deferred calls
+		res, err := runWithTempProposal(baseDir, "tmp_rollback_proposal-*.json", propData, func(path string) (map[string]interface{}, error) {
+			return invokeHowlFrame(path, ev, rtEv, repoCfg)
+		})
 		if err != nil {
 			die("failed", "EVALUATION_ERROR", "Rollback evaluation error: %v", err)
 		}
