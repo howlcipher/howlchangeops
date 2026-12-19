@@ -2,9 +2,13 @@ package main
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -327,7 +331,9 @@ var removeTempFile = os.Remove
 
 // removeTempProposal removes a temporary proposal. A missing file is fine; any
 // other failure is reported on stderr and does not change the command result.
-// It is called exactly once per temporary file, by runWithTempProposal.
+// Its call sites are runWithTempProposal (the single deferred removal of a
+// proposal) and writeTempProposal (cleanup of a partial file, before any path
+// is returned).
 func removeTempProposal(path string) { removeTemp("proposal", path) }
 
 // removeTemp is the one place a temporary file is removed: a missing file is
@@ -348,6 +354,23 @@ func runWithTempProposal(dir, pattern string, data []byte, evaluate func(path st
 	path := writeTempProposal(dir, pattern, data)
 	defer removeTempProposal(path)
 	return evaluate(path)
+}
+
+// describeReceiptFailure explains a failed receipt write. The two cases differ
+// in whether replay protection still holds, and the advice must not tell an
+// operator to delete an entry that is the thing protecting against replay.
+func describeReceiptFailure(err error, decID, receiptPath string) (headline, advice string) {
+	switch {
+	case errors.Is(err, fs.ErrExist):
+		return "An entry already exists at the receipt path, so replay protection remains in force.",
+			fmt.Sprintf("Inspect and reconcile the existing entry at %s. Do NOT remove it: it is what blocks a replay of decision %s. If another execute of the same decision ran concurrently, the action may have run twice; check the repository state.", receiptPath, decID)
+	case errors.Is(err, errReceiptNotOurs):
+		return "The entry published at the receipt path is not the file this run wrote, so replay protection remains in force but its contents are untrusted.",
+			fmt.Sprintf("Inspect the entry at %s and do not delete it blindly. Check the repository state to see whether the action ran more than once.", receiptPath)
+	default:
+		return "NO RECEIPT WAS WRITTEN, so replay protection is lost for this decision.",
+			fmt.Sprintf("Do not re-run decision %s blindly: check the repository state, fix the cause above (permissions or space in the receipts directory), then record the outcome by hand. Do not delete other entries in the receipts directory.", decID)
+	}
 }
 
 // readExistingReceipt reports whether an entry exists at path and, if it is a
@@ -374,31 +397,68 @@ func readExistingReceipt(path string, readFile func(string) ([]byte, error)) (da
 	return data, true, nil
 }
 
+// errReceiptNotOurs reports that the entry published at the receipt path is not
+// the file writeReceiptNoFollow wrote (its temporary name was replaced between
+// close and link). The published entry is left alone: it cannot be proven ours.
+var errReceiptNotOurs = errors.New("the entry published at the receipt path is not the file that was written")
+
+// beforeReceiptLink is a test seam called with the temporary path just before
+// it is linked into place.
+var beforeReceiptLink = func(tmpPath string) {}
+
 // writeReceiptNoFollow creates the receipt at path without following or
 // replacing anything already there: the data goes to an exclusively created
-// temporary file in the same directory, which is then hard-linked to path.
-// link(2) fails with EEXIST for any existing entry, including a symlink (live
-// or dangling), so a link planted at path is never written through and an
-// existing receipt is never overwritten. The temporary name is always removed.
+// temporary file (O_EXCL, mode 0644 subject to the umask, like os.WriteFile) in
+// the same directory, which is then hard-linked to path. link(2) fails with
+// EEXIST for any existing entry, including a symlink (live or dangling), so a
+// link planted at path is never written through and an existing receipt is never
+// overwritten (errors.Is(err, fs.ErrExist) then tells the caller an entry
+// already exists). The descriptor stays open across the link, and afterwards
+// the entry at path must be a regular file that is the same file as the
+// descriptor; otherwise errReceiptNotOurs is returned and nothing is deleted.
+// The temporary name is always removed.
 func writeReceiptNoFollow(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".receipt-*.tmp")
+	var tmp *os.File
+	var tmpPath string
+	for i := 0; ; i++ {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return err
+		}
+		tmpPath = filepath.Join(filepath.Dir(path), ".receipt-"+hex.EncodeToString(rnd[:])+".tmp")
+		f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			tmp = f
+			break
+		}
+		if !errors.Is(err, fs.ErrExist) || i >= 10 {
+			return err
+		}
+	}
+	defer removeTemp("receipt", tmpPath)
+	closed := false
+	defer func() {
+		if !closed {
+			tmp.Close()
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	want, err := tmp.Stat()
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer removeTemp("receipt", tmpPath)
-	// Set the mode on the open file, so nothing but the final link(2) acts by pathname.
-	werr := tmp.Chmod(0644)
-	if werr == nil {
-		_, werr = tmp.Write(data)
+	beforeReceiptLink(tmpPath)
+	if err := os.Link(tmpPath, path); err != nil {
+		return err
 	}
-	if cerr := tmp.Close(); werr == nil {
-		werr = cerr
+	got, err := os.Lstat(path)
+	if err != nil || !got.Mode().IsRegular() || !os.SameFile(want, got) {
+		return errReceiptNotOurs
 	}
-	if werr != nil {
-		return werr
-	}
-	return os.Link(tmpPath, path)
+	closed = true
+	return tmp.Close()
 }
 
 func getApprovalKey() []byte {
@@ -1502,19 +1562,22 @@ func main() {
 			"receipt_schema":          receipt.Schema,
 		}
 		if receiptErr != nil {
-			// The action has run but no receipt could be recorded; say so loudly.
-			msg := fmt.Sprintf("action executed but the receipt could not be written: %v", receiptErr)
+			// The action has run but no receipt could be recorded; say so loudly,
+			// and say accurately whether replay protection still holds.
+			receiptPath := filepath.Join(receiptsDir, decID+".json")
+			headline, advice := describeReceiptFailure(receiptErr, decID, receiptPath)
+			msg := fmt.Sprintf("action executed but the receipt could not be written: %v. %s %s", receiptErr, headline, advice)
 			if errMsg != "" {
 				msg += fmt.Sprintf(" (the action also reported: %s)", errMsg)
 			}
 			if !jsonOut {
 				// Text mode has no result envelope, so say it plainly on stderr.
-				fmt.Fprintf(os.Stderr, "RECEIPT_WRITE_FAILED: the action %s ran on %s (verification: %s) but NO RECEIPT WAS WRITTEN.\n", dec.Proposal.Action, dec.Proposal.Repo, verStatus)
+				fmt.Fprintf(os.Stderr, "RECEIPT_WRITE_FAILED: the action %s ran on %s (verification: %s). %s\n", dec.Proposal.Action, dec.Proposal.Repo, verStatus, headline)
 				fmt.Fprintf(os.Stderr, "Reason: %v\n", receiptErr)
 				if errMsg != "" {
 					fmt.Fprintf(os.Stderr, "The action also reported: %s\n", errMsg)
 				}
-				fmt.Fprintf(os.Stderr, "No receipt was written, so replay protection is lost for decision %s. Do not re-run it blindly: check the repository state, remove whatever is at %s, then record the outcome by hand.\n", decID, filepath.Join(receiptsDir, decID+".json"))
+				fmt.Fprintf(os.Stderr, "%s\n", advice)
 			}
 			writeResult("failed", execData, "RECEIPT_WRITE_FAILED", msg)
 			os.Exit(1)

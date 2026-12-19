@@ -225,6 +225,25 @@ func (f *boundaryFixture) runText(args ...string) (string, int) {
 	return string(out), 0
 }
 
+// runSplit runs a command in text mode and returns stdout and stderr separately.
+func (f *boundaryFixture) runSplit(args ...string) (stdout, stderr string, exit int) {
+	f.t.Helper()
+	f.before = f.snap()
+	cmd := exec.Command(f.bin, args...)
+	cmd.Dir = f.work
+	cmd.Env = f.env()
+	var so, se strings.Builder
+	cmd.Stdout, cmd.Stderr = &so, &se
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		exit = ee.ExitCode()
+	} else if err != nil {
+		f.t.Fatal(err)
+	}
+	return so.String(), se.String(), exit
+}
+
 func (f *boundaryFixture) expectRefusal(res *result, exit int, status, code string) {
 	f.t.Helper()
 	if exit != 1 {
@@ -1190,18 +1209,98 @@ func TestDeploymentBoundaryReceiptWriteDoesNotFollowPlantedLink(t *testing.T) {
 	}
 }
 
-// In text (non-JSON) mode a RECEIPT_WRITE_FAILED must not be silent: an
-// operator needs to know the action ran, how it verified, that no receipt was
-// recorded (replay protection is lost for this decision) and what to do.
+// In text (non-JSON) mode a RECEIPT_WRITE_FAILED must not be silent, on stderr.
+// When an entry already exists at the receipt path (EEXIST, here a planted link,
+// in life a concurrent execute's genuine receipt) replay protection is still in
+// force, so the operator must be told to inspect it and NOT to remove it.
 func TestDeploymentBoundaryReceiptWriteFailureIsLoudInTextMode(t *testing.T) {
 	f, dec, _, _ := plantedLinkFixture(t)
-	out, exit := f.runText("execute", dec.ID)
+	stdout, stderr, exit := f.runSplit("execute", dec.ID)
 	if exit != 1 {
-		t.Fatalf("exit = %d, want 1\n%s", exit, out)
+		t.Fatalf("exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", exit, stdout, stderr)
 	}
-	for _, want := range []string{"RECEIPT_WRITE_FAILED", "create_release_candidate", "verification: PASS", "No receipt was written", "replay protection", "Do not re-run"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("text output lacks %q:\n%s", want, out)
+	for _, want := range []string{"RECEIPT_WRITE_FAILED", "create_release_candidate", "verification: PASS", "already exists", "replay protection remains in force", "Do NOT remove it", "run twice"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+	for _, bad := range []string{"replay protection is lost", "remove whatever"} {
+		if strings.Contains(stderr, bad) {
+			t.Fatalf("stderr wrongly says %q for an existing entry:\n%s", bad, stderr)
+		}
+	}
+	if strings.Contains(stdout, "RECEIPT_WRITE_FAILED") {
+		t.Fatalf("warning leaked to stdout:\n%s", stdout)
+	}
+}
+
+// JSON mode carries the same distinction in the error message.
+func TestDeploymentBoundaryReceiptWriteFailureJSONMessageExistingEntry(t *testing.T) {
+	f, dec, _, _ := plantedLinkFixture(t)
+	res, exit := f.run("execute", dec.ID)
+	f.expectRefusal(res, exit, "failed", "RECEIPT_WRITE_FAILED")
+	expectMessage(t, res, "already exists")
+	if strings.Contains(res.Error.Message, "replay protection is lost") {
+		t.Fatalf("message wrongly says replay protection is lost: %s", res.Error.Message)
+	}
+}
+
+// Nothing was linked (the receipts directory became unwritable after the replay
+// check): no receipt exists, so replay protection really is lost, and the
+// recovery advice must not involve deleting other entries.
+func TestDeploymentBoundaryReceiptWriteFailureNothingLinked(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions do not bind root")
+	}
+	f, dec, receipts, _ := plantedLinkFixture(t)
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'HowlFrame 0.1.0'; echo 'HFBC format: 1'; exit 0; fi\nchmod 555 '" + receipts + "'\necho '{\"decision\":\"ALLOW\",\"reason\":\"test\"}'\n"
+	if err := os.WriteFile(f.hfBin, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(receipts, 0755) })
+	_, stderr, exit := f.runSplit("execute", dec.ID)
+	if exit != 1 {
+		t.Fatalf("exit = %d, want 1\n%s", exit, stderr)
+	}
+	for _, want := range []string{"RECEIPT_WRITE_FAILED", "NO RECEIPT WAS WRITTEN", "replay protection is lost", "verification: PASS"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+	for _, bad := range []string{"remove whatever", "Do NOT remove it", "already exists"} {
+		if strings.Contains(stderr, bad) {
+			t.Fatalf("stderr wrongly contains %q:\n%s", bad, stderr)
+		}
+	}
+}
+
+// writeReceiptNoFollow publishes the file it wrote, not whatever a replaced
+// temporary pathname resolves to. A swap between close and link is detected
+// (SameFile against the open descriptor), reported as a failure, and the
+// published entry is left alone.
+func TestWriteReceiptNoFollowDetectsSwappedTemp(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "r.json")
+	orig := beforeReceiptLink
+	beforeReceiptLink = func(tmp string) {
+		if err := os.Remove(tmp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tmp, []byte("attacker"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { beforeReceiptLink = orig })
+	err := writeReceiptNoFollow(path, []byte("genuine"))
+	if !errors.Is(err, errReceiptNotOurs) {
+		t.Fatalf("err = %v, want errReceiptNotOurs", err)
+	}
+	if b, rerr := os.ReadFile(path); rerr != nil || string(b) != "attacker" {
+		t.Fatalf("published entry was disturbed or removed: %q %v", b, rerr)
+	}
+	for _, n := range mustReadDir(t, dir) {
+		if strings.HasPrefix(n, ".receipt-") {
+			t.Fatalf("temporary name left behind: %s", n)
 		}
 	}
 }
@@ -1544,11 +1643,9 @@ func TestTempProposalCleanupNeverDiscardsErrors(t *testing.T) {
 				break
 			}
 			pos := off + i
-			if name != "removeTempFile(" || !strings.HasPrefix(text[max(0, pos-4):pos], "var ") {
-				if pos < start || pos > end {
-					line := 1 + strings.Count(text[:pos], "\n")
-					t.Errorf("main.go:%d calls %s outside removeTemp", line, name)
-				}
+			if pos < start || pos > end {
+				line := 1 + strings.Count(text[:pos], "\n")
+				t.Errorf("main.go:%d calls %s outside removeTemp", line, name)
 			}
 			off = pos + len(name)
 		}

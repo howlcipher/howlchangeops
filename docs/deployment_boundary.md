@@ -23,7 +23,7 @@ Task record: `verify_deployment_boundary`.
 | GitHub (optional) | `gh` on `PATH` only when a repo has a `github.com` `origin`; remote evidence is skipped otherwise | `adapter/main.go:368-390` |
 | Configuration | A set `HOWLCHANGEOPS_CONFIG` (or `CHANGEOPS_CONFIG`) is used alone and disables every fallback (`adapter/interop.go:122-127`); otherwise the first readable of `$XDG_CONFIG_HOME/howlchangeops/howlchangeops-config.json` (default `~/.config/howlchangeops/`), then `config/howlchangeops-config.json`, then `config/changeops-config.json` in the working directory. No configuration means `CONFIG_UNAVAILABLE` | `adapter/interop.go:121-137`, `adapter/main.go:784`, `TestConfigCandidatesPreferExplicitThenXDG`, `TestJSONEnvelopesWithoutConfiguration` |
 | Per-repo configuration | `path`, `allowed_branches`, `allowed_actions`, `validation_profile` (`go` or `python-stdlib`; anything else is refused) | `adapter/main.go:97-107`, `adapter/main.go:533`, `TestUnsupportedProfilePublicCommands` |
-| Credentials: approval key | A readable, non-blank file named by `HOWLCHANGEOPS_APPROVAL_KEY_FILE` (or `CHANGEOPS_APPROVAL_KEY_FILE`), outside the repository. Without it, or with an empty or whitespace-only file, `approve` and `execute` are refused | `adapter/main.go:403-420`, `adapter/main.go:1189`, `adapter/main.go:1298`, `TestDeploymentBoundaryApproveRefusals`, `TestDeploymentBoundaryExecuteRefusals` |
+| Credentials: approval key | A readable, non-blank file named by `HOWLCHANGEOPS_APPROVAL_KEY_FILE` (or `CHANGEOPS_APPROVAL_KEY_FILE`), outside the repository. Without it, or with an empty or whitespace-only file, `approve` and `execute` are refused | `adapter/main.go:464-481`, `adapter/main.go:1250`, `adapter/main.go:1359`, `TestDeploymentBoundaryApproveRefusals`, `TestDeploymentBoundaryExecuteRefusals` |
 | Credentials: GitHub | Whatever `gh` is already authenticated with; HowlChangeOps stores none | `adapter/main.go:361-366` |
 | State directory | `HOWLCHANGEOPS_BASE` (or `CHANGEOPS_BASE`), else an existing `.howlchangeops`, else an existing legacy `.changeops`, in the working directory (`adapter/main.go:229-236`). On a fresh install the default `.howlchangeops` is created by `initDirs` (`adapter/main.go:221`, `:243-246`). Holds decisions, approvals, receipts and history | `adapter/main.go:228-247` |
 | Host trust | The binary, policy, configuration, key file and state directory must not be writable by the proposer. This is an assumption, not an enforced check | `docs/threat_model.md`, [Gaps](#gaps) G2, G3 |
@@ -114,7 +114,7 @@ and requires each to be one of the expected read-only calls.
 | --- | --- | --- |
 | Unknown decision refused (`DECISION_NOT_FOUND`) | `adapter/main.go:1077` | `TestDeploymentBoundaryApproveRefusals/unknown_decision` |
 | Edited decision refused (`DECISION_MODIFIED`) | `adapter/main.go:1081-1083` | `.../modified_decision` |
-| No usable approval key (unset, unreadable, empty or whitespace-only): refused, nothing written (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1189-1191` (`getApprovalKey`, `:403`) | `.../approval_key_not_configured`, `.../approval_key_file_unreadable`, `.../approval_key_file_empty`, `.../approval_key_file_whitespace_only` |
+| No usable approval key (unset, unreadable, empty or whitespace-only): refused, nothing written (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1250-1252` (`getApprovalKey`, `:464`) | `.../approval_key_not_configured`, `.../approval_key_file_unreadable`, `.../approval_key_file_empty`, `.../approval_key_file_whitespace_only` |
 | No terminal and no `--owner-confirmed`: refused (`OWNER_CONFIRMATION_REQUIRED`) | `adapter/main.go:1095-1098` | `.../no_terminal_and_no_owner-confirmed_flag` |
 | Approval records the confirmation kind and the guarantee `cooperative_confirmation_only`, both HMAC-signed | `adapter/main.go:1105-1123` | `TestConfirmationIsSigned`, `TestAuthorizationGuaranteeIsSigned` (`adapter/approval_owner_test.go`) |
 
@@ -124,9 +124,9 @@ and requires each to be one of the expected read-only calls.
 | --- | --- | --- |
 | Unknown decision refused (`DECISION_NOT_FOUND`) | `adapter/main.go:1153` | `TestDeploymentBoundaryExecuteRefusals/unknown_decision` |
 | Edited decision refused (`DECISION_MODIFIED`) | `adapter/main.go:1157-1159` | `.../modified_decision` |
-| Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); anything at the receipt path that is not a readable regular file (unreadable file, directory, symlink live or dangling) is refused too (`RECEIPT_UNREADABLE`) | `adapter/main.go:1270-1288` (`readExistingReceipt`, `:360`) | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt`, `TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink`, `TestDeploymentBoundaryExecuteRefusesLiveReceiptSymlink`; shell replay scenario in `tests/adversarial_test.sh` |
+| Replay refused once a readable receipt exists, whatever its verdict (`ALREADY_EXECUTED`); anything at the receipt path that is not a readable regular file (unreadable file, directory, symlink live or dangling) is refused too (`RECEIPT_UNREADABLE`) | `adapter/main.go:1331-1349` (`readExistingReceipt`, `:382`) | `.../replay_after_passed_receipt`, `.../replay_after_failed_receipt`, `.../replay_after_unparsable_receipt`, `TestDeploymentBoundaryExecuteRefusesUnreadableReceipt`, `TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink`, `TestDeploymentBoundaryExecuteRefusesLiveReceiptSymlink`; shell replay scenario in `tests/adversarial_test.sh` |
 | Decision for a repo absent from the trusted config refused (`UNKNOWN_REPOSITORY`) | `adapter/main.go:1179-1182` | `.../repository_not_in_trusted_configuration` |
-| No usable approval key (as for `approve`): refused (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1298-1300` (`getApprovalKey`, `:403`) | `.../approval_key_not_configured`, `.../approval_key_file_empty`, `.../approval_key_file_whitespace_only` |
+| No usable approval key (as for `approve`): refused (`APPROVAL_KEY_MISSING`) | `adapter/main.go:1359-1361` (`getApprovalKey`, `:464`) | `.../approval_key_not_configured`, `.../approval_key_file_empty`, `.../approval_key_file_whitespace_only` |
 | Forged or edited approval refused (`APPROVAL_INVALID`) | `adapter/main.go:1197-1206` | `.../approval_signature_forged`, `.../approval_edited_after_signing`; shell scenarios 1 and 2 in `tests/adversarial_test.sh` |
 | Approval bound to a different decision digest refused (`APPROVAL_INVALID`) | `adapter/main.go:1197` | `.../validly_signed_approval_bound_to_a_different_decision_digest` |
 | Expired approval refused (`APPROVAL_EXPIRED`) | `adapter/main.go:1199-1203` | `.../approval_expired` |
@@ -237,13 +237,22 @@ elsewhere on this page predate these fixes and may be off by a few lines.
     temporary file in the receipts directory and hard-links it to the final
     name. `link(2)` fails for any existing entry (including a symlink, live or
     dangling), so nothing is written through a link and an existing receipt is
-    never overwritten; the temporary name is always removed, and the file's mode
-    is set on the open file rather than by pathname. If the action ran
+    never overwritten; the temporary name is always removed. If the action ran
     but the receipt cannot be written, `execute` exits 1 with status `failed`
-    and code `RECEIPT_WRITE_FAILED`, and the audit entry records the error (successful audit entries carry no
+    and code `RECEIPT_WRITE_FAILED`. The advice depends on the cause: if an
+    entry already exists at the path (`EEXIST`, for example a concurrent
+    execute's genuine receipt) replay protection still holds and the operator
+    is told to inspect it and not to remove it (the action may have run twice);
+    if nothing was linked, no receipt exists, replay protection is lost for that
+    decision, and the advice is to check the repository state and record the
+    outcome by hand without deleting other entries. The temporary file is
+    created with a random name, `O_EXCL` and mode 0644 subject to the umask, kept
+    open across the link, and the published entry is checked with `os.SameFile`
+    against that descriptor; a mismatch is reported (`RECEIPT_WRITE_FAILED`) and
+    the entry is left alone, and the audit entry records the error (successful audit entries carry no
     `receipt_error` field). In text mode, where there is no result envelope,
-    a diagnostic on stderr says what ran, how it verified, that no receipt was
-    written, why, and not to re-run it blindly; the reply also includes the
+    a diagnostic on stderr says what ran, how it verified, whether replay
+    protection still holds, why, and what to do (see above); the reply also includes the
     action's own error when it failed too.
     A prior receipt never needs replacing: `execute` refuses every existing
     receipt, whatever its verdict, with `ALREADY_EXECUTED`.
@@ -254,7 +263,12 @@ elsewhere on this page predate these fixes and may be off by a few lines.
   an injected reader, because a real race cannot be forced deterministically),
   `TestDeploymentBoundaryReceiptWriteDoesNotFollowPlantedLink` (a fake policy
   plants a link after the replay check; target untouched) and
-  `TestDeploymentBoundaryReceiptWrittenOnSuccess`. Deleting a receipt still
+  `TestDeploymentBoundaryReceiptWrittenOnSuccess`,
+  `TestDeploymentBoundaryReceiptWriteFailureIsLoudInTextMode` (stderr captured
+  separately; existing-entry advice), `...JSONMessageExistingEntry`,
+  `...NothingLinked` (read-only receipts directory; skipped as root),
+  `TestWriteReceiptNoFollowDetectsSwappedTemp` and
+  `TestWriteReceiptNoFollowHonoursUmask`. Deleting a receipt still
   permits re-execution, which remains the host-trust assumption under G3 below.
 
 ## Gaps
@@ -274,8 +288,8 @@ These are documented observations that remain open.
   assumptions; no code enforces them. (The narrower bypass, a receipt that
   exists but cannot be read, is closed; see Closed gaps.)
 * **G4. `executeModelB` is unreachable.** `adapter/authority.go:361` is called
-  only from `adapter/main.go:1265-1266`, which the `model_b` gate at
-  `adapter/main.go:902-907` pre-empts. This matches the documented unconditional
+  only from `adapter/main.go:1326-1327`, which the `model_b` gate at
+  `adapter/main.go:963-970` pre-empts. This matches the documented unconditional
   refusal, but the function is dead code with no test; a future change that
   removes the gate would expose it. `TestModelBUnavailableFailsClosedBeforeLegacyPaths`
   is the only guard.
