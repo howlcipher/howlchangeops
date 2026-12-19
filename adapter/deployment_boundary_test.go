@@ -267,11 +267,18 @@ func (f *boundaryFixture) snap() map[string]string {
 				sum = "symlink to " + target
 			} else if !e.IsDir() {
 				data, err := os.ReadFile(filepath.Join(dir, e.Name()))
-				if err != nil {
+				if errors.Is(err, os.ErrPermission) {
+					info, ierr := e.Info()
+					if ierr != nil {
+						f.t.Fatal(ierr)
+					}
+					sum = "unreadable " + info.Mode().String()
+				} else if err != nil {
 					f.t.Fatal(err)
+				} else {
+					h := sha256.Sum256(data)
+					sum = hex.EncodeToString(h[:])
 				}
-				h := sha256.Sum256(data)
-				sum = hex.EncodeToString(h[:])
 			}
 			m[d+"/"+e.Name()] = sum
 		}
@@ -1083,6 +1090,180 @@ func TestDeploymentBoundaryExecuteRefusesDanglingReceiptSymlink(t *testing.T) {
 	}
 }
 
+// A regular receipt file that cannot be read (mode 000) fails closed (gap G3).
+func TestDeploymentBoundaryExecuteRefusesPermissionDeniedReceipt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions do not bind root")
+	}
+	bin := buildFakePolicyBinary(t)
+	f := newBoundaryFixture(t, bin, "", nil)
+	dec := f.writeDecision("decision-denied-receipt", "create_release_candidate", "testrepo")
+	f.putApproval(dec, nil, nil)
+	if err := os.MkdirAll(filepath.Join(f.state, "receipts"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	rp := filepath.Join(f.state, "receipts", dec.ID+".json")
+	if err := os.WriteFile(rp, []byte(`{"verification":"PASS"}`), 0000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(rp, 0644) })
+	res, exit := f.run("execute", dec.ID)
+	f.expectRefusal(res, exit, "denied", "RECEIPT_UNREADABLE")
+	f.assertNoSideEffects()
+}
+
+// Once an entry has been observed at the receipt path, a later read failure of
+// any kind, including "not exist" because it vanished in between, must not be
+// treated as "no receipt". Only an initial Lstat of not-exist allows execution.
+func TestReadExistingReceiptFailsClosedAfterObservation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "r.json")
+	if _, exists, err := readExistingReceipt(path, os.ReadFile); exists || err != nil {
+		t.Fatalf("absent receipt: exists=%v err=%v", exists, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"verification":"PASS"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	vanished := func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	if _, exists, err := readExistingReceipt(path, vanished); !exists || err == nil {
+		t.Fatalf("receipt that vanished after Lstat: exists=%v err=%v, want an error", exists, err)
+	}
+	denied := func(string) ([]byte, error) { return nil, os.ErrPermission }
+	if _, exists, err := readExistingReceipt(path, denied); !exists || err == nil {
+		t.Fatalf("unreadable receipt: exists=%v err=%v, want an error", exists, err)
+	}
+	if data, exists, err := readExistingReceipt(path, os.ReadFile); !exists || err != nil || len(data) == 0 {
+		t.Fatalf("readable receipt: %q exists=%v err=%v", data, exists, err)
+	}
+}
+
+// The receipt is written without following or replacing anything at its path
+// (gap G3). A fake policy that returns ALLOW plants a symlink at the receipt
+// path after the replay check but before the write; the action then runs, the
+// write refuses, and the link target is untouched.
+func TestDeploymentBoundaryReceiptWriteDoesNotFollowPlantedLink(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	f := newBoundaryFixture(t, bin, "", nil)
+	dec := f.writeDecision("decision-planted-link", "create_release_candidate", "testrepo")
+	f.putApproval(dec, nil, nil)
+	receipts := filepath.Join(f.state, "receipts")
+	if err := os.MkdirAll(receipts, 0755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(f.root, "victim-receipt.json")
+	if err := os.WriteFile(target, []byte("victim"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'HowlFrame 0.1.0'; echo 'HFBC format: 1'; exit 0; fi\nln -s '" + target + "' '" + filepath.Join(receipts, dec.ID+".json") + "'\necho '{\"decision\":\"ALLOW\",\"reason\":\"test\"}'\n"
+	if err := os.WriteFile(f.hfBin, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	res, exit := f.run("execute", dec.ID)
+	f.expectRefusal(res, exit, "failed", "RECEIPT_WRITE_FAILED")
+	if b, err := os.ReadFile(target); err != nil || string(b) != "victim" {
+		t.Fatalf("link target was written through: %q %v", b, err)
+	}
+	if fi, err := os.Lstat(filepath.Join(receipts, dec.ID+".json")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("planted link was replaced: %v", err)
+	}
+	for _, e := range mustReadDir(t, receipts) {
+		if strings.HasPrefix(e, ".receipt-") {
+			t.Fatalf("temporary receipt left behind: %s", e)
+		}
+	}
+}
+
+func mustReadDir(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// A successful execute writes the receipt through the same path; it must
+// still exist, be a regular file and parse.
+func TestDeploymentBoundaryReceiptWrittenOnSuccess(t *testing.T) {
+	bin := buildFakePolicyBinary(t)
+	f := newBoundaryFixture(t, bin, "", nil)
+	dec := f.writeDecision("decision-receipt-ok", "create_release_candidate", "testrepo")
+	f.putApproval(dec, nil, nil)
+	// The action creates an annotated tag, which needs a git identity.
+	f.extra = []string{"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=t@example.com"}
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'HowlFrame 0.1.0'; echo 'HFBC format: 1'; exit 0; fi\necho '{\"decision\":\"ALLOW\",\"reason\":\"test\"}'\n"
+	if err := os.WriteFile(f.hfBin, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	res, exit := f.run("execute", dec.ID)
+	if exit != 0 {
+		t.Fatalf("execute: %d %+v", exit, res)
+	}
+	rp := filepath.Join(f.state, "receipts", dec.ID+".json")
+	fi, err := os.Lstat(rp)
+	if err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("receipt missing or not regular: %v", err)
+	}
+	var rec ExecutionReceipt
+	b, _ := os.ReadFile(rp)
+	if json.Unmarshal(b, &rec) != nil || rec.Verification != "PASS" {
+		t.Fatalf("bad receipt: %s", b)
+	}
+	for _, n := range mustReadDir(t, filepath.Dir(rp)) {
+		if strings.HasPrefix(n, ".receipt-") {
+			t.Fatalf("temporary receipt left behind: %s", n)
+		}
+	}
+}
+
+// Each temporary proposal is removed exactly once, whether the evaluation
+// returns or panics, and the file exists while the evaluation runs. A second
+// removal by pathname could delete a file another process created at that name.
+func TestRunWithTempProposalRemovesExactlyOnce(t *testing.T) {
+	var removed []string
+	orig := removeTempFile
+	removeTempFile = func(p string) error { removed = append(removed, p); return os.Remove(p) }
+	t.Cleanup(func() { removeTempFile = orig })
+	dir := t.TempDir()
+
+	var seen string
+	_, err := runWithTempProposal(dir, "tmp_x-*.json", []byte(`{"a":1}`), func(path string) (map[string]interface{}, error) {
+		seen = path
+		if b, err := os.ReadFile(path); err != nil || string(b) != `{"a":1}` {
+			t.Fatalf("proposal not readable during evaluation: %q %v", b, err)
+		}
+		return nil, errors.New("evaluation failed")
+	})
+	if err == nil {
+		t.Fatal("expected the evaluation error back")
+	}
+	if len(removed) != 1 || removed[0] != seen {
+		t.Fatalf("removals on return: %v, want exactly [%s]", removed, seen)
+	}
+	if _, err := os.Lstat(seen); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temp file left behind: %v", err)
+	}
+
+	removed = nil
+	func() {
+		defer func() { _ = recover() }()
+		runWithTempProposal(dir, "tmp_x-*.json", []byte(`{}`), func(path string) (map[string]interface{}, error) {
+			seen = path
+			panic("boom")
+		})
+	}()
+	if len(removed) != 1 || removed[0] != seen {
+		t.Fatalf("removals on panic: %v, want exactly [%s]", removed, seen)
+	}
+	if left, _ := os.ReadDir(dir); len(left) != 0 {
+		t.Fatalf("temp files left behind: %v", left)
+	}
+}
+
 // Rollback verifies the decision digest exactly as approve and execute do
 // (gap G8, fixed). An edited decision is refused before any tag lookup, rollback
 // proposal, policy run or tag mutation, even when a candidate tag matching the
@@ -1307,34 +1488,43 @@ func TestDeploymentBoundaryProposalWriteFailureRefusesBeforePolicy(t *testing.T)
 	})
 }
 
-// Every temporary-proposal removal must go through removeTempProposal, which
-// reports a failed removal on stderr; a bare os.Remove anywhere in main.go
-// would discard the error silently. Source guard, since a removal failure is
-// hard to provoke from a test.
+// Every temporary-file removal must go through removeTemp, which reports a
+// failed removal on stderr (a bare os.Remove would discard the error), and each
+// temporary proposal has exactly one removal: the defer in runWithTempProposal,
+// plus the cleanup of a partial file inside writeTempProposal itself (before any
+// path is returned). Source guard, since these are hard to provoke from a test.
 func TestTempProposalCleanupNeverDiscardsErrors(t *testing.T) {
 	src, err := os.ReadFile("main.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(src)
-	start := strings.Index(text, "func removeTempProposal(")
+	start := strings.Index(text, "func removeTemp(")
 	if start < 0 {
-		t.Fatal("removeTempProposal not found")
+		t.Fatal("removeTemp not found")
 	}
 	end := start + strings.Index(text[start:], "\n}\n")
-	for _, name := range []string{"os.Remove(", "os.RemoveAll("} {
+	for _, name := range []string{"os.Remove(", "os.RemoveAll(", "removeTempFile("} {
 		for off := 0; ; {
 			i := strings.Index(text[off:], name)
 			if i < 0 {
 				break
 			}
 			pos := off + i
-			if pos < start || pos > end {
-				line := 1 + strings.Count(text[:pos], "\n")
-				t.Errorf("main.go:%d calls %s outside removeTempProposal", line, name)
+			if name != "removeTempFile(" || !strings.HasPrefix(text[max(0, pos-4):pos], "var ") {
+				if pos < start || pos > end {
+					line := 1 + strings.Count(text[:pos], "\n")
+					t.Errorf("main.go:%d calls %s outside removeTemp", line, name)
+				}
 			}
 			off = pos + len(name)
 		}
+	}
+	if n := strings.Count(text, "removeTempProposal(") - strings.Count(text, "func removeTempProposal("); n != 2 {
+		t.Errorf("removeTempProposal has %d call sites, want 2 (writeTempProposal partial-file cleanup and the single defer in runWithTempProposal)", n)
+	}
+	if n := strings.Count(text, "defer removeTempProposal("); n != 1 {
+		t.Errorf("%d deferred temp-proposal removals, want exactly 1", n)
 	}
 }
 
